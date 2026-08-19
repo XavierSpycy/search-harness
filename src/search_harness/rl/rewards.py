@@ -8,7 +8,15 @@ class RewardFunction:
         raise NotImplementedError
 
     def process_rewards(self, trajectory: Trajectory) -> List[float]:
-        return []
+        """Default per-step decomposition: sparse outcome reward.
+
+        Outcome-only reward functions attach the whole reward to the
+        final step (zeros elsewhere). Override for per-step designs.
+        """
+        rewards = [0.0] * len(trajectory.steps)
+        if rewards:
+            rewards[-1] = self.outcome_reward(trajectory)
+        return rewards
 
 
 class RewardSum(RewardFunction):
