@@ -1,0 +1,259 @@
+"""Launch slime Search-R1 training (Qwen2.5-3B on 2×A800) from this repo.
+
+The launcher activates the slime conda env, restarts a local Ray head,
+and submits slime's ``train.py`` with this repo's custom generate/reward
+functions (``experiments/slime_generate.py``).
+
+Smoke run (2 GRPO iterations, <30 min once the env is built):
+
+    SERPER_API_KEY=xxx python experiments/train.py --smoke
+
+Full run (3000 rollouts, saves checkpoints):
+
+    SERPER_API_KEY=xxx python experiments/train.py
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULTS = {
+    "base": "/root/autodl-fs",
+    "micromamba_env": "slime",
+    "model_script": "scripts/models/qwen2.5-3B.sh",
+    "num_gpus": 2,
+}
+
+SMOKE = {
+    "rollout_batch_size": 4,
+    "n_samples_per_prompt": 4,
+    "num_rollout": 2,
+    "rollout_max_response_len": 512,
+    "max_tokens_per_gpu": 2048,
+    "save_interval": None,
+}
+
+FULL = {
+    "rollout_batch_size": 32,
+    "n_samples_per_prompt": 8,
+    "num_rollout": 3000,
+    "rollout_max_response_len": 512,
+    "max_tokens_per_gpu": 9216,
+    "save_interval": 20,
+}
+
+
+def parse_model_args(script: Path):
+    """Extract the MODEL_ARGS=(...) block from a slime model script."""
+    text = script.read_text()
+    match = re.search(r"MODEL_ARGS=\(\s*(.*?)\s*\)", text, re.DOTALL)
+    if not match:
+        raise SystemExit(f"cannot find MODEL_ARGS in {script}")
+    args = []
+    for line in match.group(1).splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            args.append(line)
+    return args
+
+
+def build_train_args(args, paths, model_args):
+    """Assemble the argument list for slime's train.py."""
+    train_args = [
+        "--actor-num-nodes", "1",
+        "--actor-num-gpus-per-node", str(args.num_gpus),
+        "--rollout-num-gpus", str(args.num_gpus),
+        "--colocate",
+        # TMS offload is disabled by default: it deadlocks sglang's startup in
+        # this pinned combo (enable_memory_saver + spawn) and is only needed
+        # when memory is tight. Re-enable with --offload-train/--offload-rollout
+        # via --train-extra-args if needed.
+        "--no-offload-train",
+        "--no-offload-rollout",
+        *model_args,
+        "--hf-checkpoint", str(paths["model"]),
+        "--ref-load", str(paths["ref_load"]),
+    ]
+    if args.save_interval:
+        train_args += ["--save", str(paths["save"]), "--save-interval", str(args.save_interval)]
+
+    mem_fraction = args.sglang_mem_fraction_static or (0.25 if args.num_gpus == 1 else 0.7)
+    train_args += [
+        "--prompt-data", str(paths["data"]),
+        "--input-key", "prompt",
+        "--label-key", "reward_model",
+        "--apply-chat-template",
+        "--rollout-shuffle",
+        "--num-rollout", str(args.num_rollout),
+        "--rollout-batch-size", str(args.rollout_batch_size),
+        "--n-samples-per-prompt", str(args.n_samples_per_prompt),
+        "--global-batch-size", str(args.rollout_batch_size * args.n_samples_per_prompt),
+        "--rollout-max-response-len", str(args.rollout_max_response_len),
+        "--rollout-temperature", "1",
+        # GRPO
+        "--advantage-estimator", "grpo",
+        "--use-kl-loss", "--kl-loss-coef", "0.001",
+        "--kl-loss-type", "low_var_kl",
+        "--entropy-coef", "0.0",
+        "--eps-clip", "0.2",
+        "--eps-clip-high", "0.28",
+        # optimizer
+        "--optimizer", "adam",
+        "--use-stateless-adam",
+        "--no-save-optim",
+        "--lr", "1e-6",
+        "--lr-decay-style", "constant",
+        "--weight-decay", "0.01",
+        "--adam-beta1", "0.9",
+        "--adam-beta2", "0.98",
+        # parallelism / perf
+        "--tensor-model-parallel-size", str(args.num_gpus),
+        "--sequence-parallel",
+        "--pipeline-model-parallel-size", "1",
+        "--context-parallel-size", "1",
+        "--expert-model-parallel-size", "1",
+        "--expert-tensor-parallel-size", "1",
+        "--recompute-granularity", "full",
+        "--recompute-method", "uniform",
+        "--recompute-num-layers", "1",
+        "--use-dynamic-batch-size",
+        "--max-tokens-per-gpu", str(args.max_tokens_per_gpu),
+        # sglang
+        "--rollout-num-gpus-per-engine", str(args.num_gpus),
+        "--sglang-mem-fraction-static", str(mem_fraction),
+        # misc
+        "--attention-dropout", "0.0",
+        "--hidden-dropout", "0.0",
+        "--accumulate-allreduce-grads-in-fp32",
+        "--attention-softmax-in-fp32",
+        "--attention-backend", "flash",
+        # this repo's custom rollout + reward
+        "--custom-generate-function-path", "slime_generate.generate",
+        "--custom-rm-path", "slime_generate.reward_func",
+    ]
+    if args.sglang_attention_backend:
+        train_args += ["--sglang-attention-backend", args.sglang_attention_backend]
+    return train_args
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--smoke", action="store_true", help="2 GRPO iterations, no checkpoints")
+    parser.add_argument("--data", default=None, help="training parquet (default: BASE/data/nq_hotpotqa_train/train.parquet)")
+    parser.add_argument("--num-rollout", type=int, default=None)
+    parser.add_argument("--rollout-batch-size", type=int, default=None)
+    parser.add_argument("--n-samples-per-prompt", type=int, default=None)
+    parser.add_argument("--save-interval", type=int, default=None, help="0/None disables checkpoints")
+    parser.add_argument("--num-gpus", type=int, default=DEFAULTS["num_gpus"])
+    parser.add_argument("--base", default=DEFAULTS["base"], help="persistent dir holding slime/, models/, data/")
+    parser.add_argument("--env-kind", choices=["conda", "micromamba"], default="conda",
+                        help="how the slime env is activated (conda by default)")
+    parser.add_argument("--conda-init", default="/root/miniconda3/etc/profile.d/conda.sh")
+    parser.add_argument("--env-name", default=DEFAULTS["micromamba_env"],
+                        help="conda env path/name or micromamba env name (default: /root/autodl-fs/conda-envs/slime)")
+    parser.add_argument("--micromamba-bin", default=None)
+    parser.add_argument("--serper-api-key", default=None, help="or SERPER_API_KEY env var")
+    parser.add_argument("--sglang-attention-backend", default=None, help="e.g. triton if flashinfer fails on sm_80")
+    parser.add_argument("--sglang-mem-fraction-static", type=float, default=None,
+                        help="sglang 显存占比（默认：单卡 0.35，多卡 0.7）")
+    parser.add_argument("--no-restart-ray", action="store_true", help="skip ray stop/start (reuse a running head)")
+    parser.add_argument("--dry-run", action="store_true", help="print the commands without running")
+    args = parser.parse_args()
+
+    base = Path(args.base)
+    paths = {
+        "slime": base / "slime",
+        "conda_env": base / "conda-envs" / "slime",
+        "megatron": base / "Megatron-LM",
+        "model": base / "models" / "Qwen2.5-3B",
+        "ref_load": base / "models" / "Qwen2.5-3B_torch_dist",
+        "save": base / "ckpts" / "search-r1-qwen2.5-3b",
+        "data": Path(args.data) if args.data else base / "data" / "nq_hotpotqa_train" / "train.parquet",
+    }
+    required = {k: v for k, v in paths.items() if k != "save"}
+    missing = [f"{name}: {path}" for name, path in required.items() if not path.exists()]
+    if missing:
+        raise SystemExit("缺少以下路径（请先完成环境构建/模型下载/数据准备）:\n  " + "\n  ".join(missing))
+
+    # preset scaling
+    preset = SMOKE if args.smoke else FULL
+    rollout_batch = args.rollout_batch_size or preset["rollout_batch_size"]
+    n_samples = args.n_samples_per_prompt or preset["n_samples_per_prompt"]
+    args.rollout_batch_size = rollout_batch
+    args.n_samples_per_prompt = n_samples
+    args.num_rollout = args.num_rollout if args.num_rollout is not None else preset["num_rollout"]
+    args.rollout_max_response_len = preset["rollout_max_response_len"]
+    args.max_tokens_per_gpu = preset["max_tokens_per_gpu"]
+    args.save_interval = preset["save_interval"] if args.save_interval is None else (args.save_interval or None)
+
+    serper_key = args.serper_api_key or os.environ.get("SERPER_API_KEY")
+    if not serper_key:
+        # fall back to the repo's .env (KEY=VALUE lines)
+        env_file = REPO_ROOT / ".env"
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("SERPER_API_KEY="):
+                    serper_key = line.split("=", 1)[1].strip() or None
+    if not serper_key:
+        raise SystemExit("需要 serper.dev API key：写入 .env 的 SERPER_API_KEY，或传 --serper-api-key（https://serper.dev 申请）")
+
+    model_args = parse_model_args(paths["slime"] / DEFAULTS["model_script"])
+    train_args = build_train_args(args, paths, model_args)
+
+    if args.env_kind == "conda":
+        env_name = args.env_name if args.env_name != DEFAULTS["micromamba_env"] else str(base / "conda-envs" / "slime")
+        activate = f"source {shlex.quote(args.conda_init)} && conda activate {shlex.quote(env_name)}"
+    else:
+        micromamba = args.micromamba_bin or str(base / "micromamba" / "bin" / "micromamba")
+        activate = f'eval "$({shlex.quote(micromamba)} shell hook -s bash)" && micromamba activate {args.env_name}'
+
+    # ray rebuilds LD_LIBRARY_PATH for workers (dropping the conda env's lib
+    # dirs), so the env's cuda_home/lib + lib must be re-injected explicitly.
+    env_ld = ":".join([f"{paths['conda_env']}/cuda_home/lib", f"{paths['conda_env']}/lib", os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(":")
+    runtime_env = {
+        "env_vars": {
+            "PYTHONPATH": ":".join(
+                [str(paths["megatron"]), str(paths["slime"]), str(REPO_ROOT), str(REPO_ROOT / "src"), str(REPO_ROOT / "experiments")]
+            ),
+            "LD_LIBRARY_PATH": env_ld,
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "SERPER_API_KEY": serper_key,
+            "HF_HOME": str(base / "hf-cache"),
+        }
+    }
+
+    train_cmd = "python3 train.py " + " ".join(train_args)
+    job_submit = (
+        "ray job submit --address=http://127.0.0.1:8265 "
+        f"--runtime-env-json={shlex.quote(json.dumps(runtime_env))} "
+        f"--working-dir {shlex.quote(str(paths['slime']))} "
+        f"-- {train_cmd}"
+    )
+    full_cmd = (
+        f"{activate} && "
+        + ("" if args.no_restart_ray else "ray stop --force >/dev/null 2>&1; ")
+        + f"ray start --head --node-ip-address 127.0.0.1 --num-gpus {args.num_gpus} --disable-usage-stats "
+        + f"&& {job_submit}"
+    )
+
+    print(f"[train] mode={'smoke' if args.smoke else 'full'}, "
+          f"rollout_batch={rollout_batch}×n={n_samples}, global={rollout_batch * n_samples}, "
+          f"num_rollout={args.num_rollout}, gpus={args.num_gpus}")
+    print(f"[train] {full_cmd}")
+    if args.dry_run:
+        return
+
+    result = subprocess.run(["bash", "-lc", full_cmd], cwd=str(paths["slime"]))
+    sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()
