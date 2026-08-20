@@ -165,6 +165,7 @@ assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 | 3 | 大轮子断流 | 同 1 | GitHub releases curl `-C -` 断点续传后本地装 | 普遍 |
 | 4 | git clone 大仓库 index-pack 损坏 | 代理损坏 git 传输 | codeload tarball + git init 重建 | 机器特定 |
 | 5 | nvidia.com 直连 404 | geo 重定向到 .cn 镜像（缺文件） | 走代理访问 .com 或查目录列表核对版本号 | 机器特定 |
+| 6 | `hf download` 大权重缺失/`CAS Client Error ... 401`（且管道吞掉退出码假装成功） | HF Xet 存储后端（cas-server.xethub.hf.co）401 | `HF_HUB_DISABLE_XET=1` 走经典下载路径；下载命令**不要用管道**（`cmd | tail` 的退出码是 tail 的），事后校验 `*.safetensors` 落盘 | 普遍 |
 
 ### 4.4 运行时依赖
 | # | 现象 | 根因 | 解法 | 分类 |
@@ -303,3 +304,50 @@ python experiments/train.py --smoke      # 复验
 - apex 轮子无旧式 `amp` 包（Megatron 只用 optimizers/normalization/multi_tensor_apply）
 - `tifffile requires numpy>=2.1`（图像库，与训练无关）
 - `deep_ep is not installed`（MoE 专用）
+
+---
+
+## 11. OPSD 复现（On-Policy Self-Distillation，arXiv:2601.18734）
+
+> 与 slime 原生 `--use-opd`（外部教师 on-policy distillation，Thinking Machines Lab）**是两个方法**，勿混淆。
+> OPSD：同一模型既是学生又是教师——学生只见问题，教师额外见特权上下文（标准答案/验证推理链）；在学生自己采样的轨迹上做逐 token 分布匹配，梯度只流经学生 logits；**纯蒸馏、无 RL 奖励、每条题 1 条 rollout**（GRPO 要 8 条）。主方法=全词表广义 JSD（β 混合 + 逐 token 裁剪 0.05，β=0 为 forward KL 即论文主配置）；消融变体=sampled-token 逆 KL（tinker loss，官方无裁剪）。
+
+### 11.1 两个实现（都在 slime 内，见 experiments/opsd.py）
+
+| | v1 `--experiment opsd-v1` | v2 `--experiment opsd-v2` |
+|---|---|---|
+| 目标 | sampled-token 逆 KL（论文 tinker 变体 + 自研对称裁剪） | 全词表广义 JSD（论文主方法） |
+| 教师 | 外部 sglang 服务器 = **初始 checkpoint**（天然固定教师，同基座 Instruct 版即可） | 同一前向里的教师视图 = 当前权重（**dynamic teacher**；论文固定教师需 fork slime 暴露 ref 全 logits，未实现） |
+| 机制 | `--custom-rm-path` 发特权视图 token 取教师 logp → post_process 存 `sample.teacher_log_probs` → `--custom-advantage-function-path` 复刻 GRPO returns + `λ·clip(d̂_t, ±c)` | `--custom-convert-samples-to-train-data-path` 把每个样本展开成学生/教师**两条标准 batch 条目**（交错、同 rollout_id）→ `--loss-type custom_loss` 复用 slime `get_responses` 切双方响应段 logits（教师侧 detach）→ β-混合 JSD + 逐 token 裁剪 |
+| 显存 | 教师服务器约 +13GB（3B 级） | 无额外常驻；micro-batch 内 2× 序列 |
+
+特权上下文：generate() 用 `sample.label["ground_truth"]` 的 question/target/path_description 构造教师 prompt（prepare_searchgym_data.py 已生成这些字段）；stage1 的 path_description 即"已验证推理链"。教师须与学生同 tokenizer（同家族）。
+
+### 11.2 启动
+
+```bash
+# v1（教师模型下载坑见 4.3：HF xet 401 → HF_HUB_DISABLE_XET=1）
+python experiments/train.py --smoke --num-gpus 1 --experiment opsd-v1 \
+    --opd-teacher-model $BASE/models/Qwen2.5-3B-Instruct
+python experiments/train.py --smoke --num-gpus 1 --experiment opsd-v2
+```
+
+旋钮经 **env vars** 注入（slime 解析器会丢弃未知 CLI flag）：`OPSD_TINKER_CLIP`（v1 裁剪，默认 0.05，0=关）、`OPSD_JSD_BETA`（v2，默认 0）、`OPSD_JSD_TOKEN_CLIP`（v2，默认 0.05）、`OPSD_LOSS_TEMPERATURE`、`OPSD_TASK_REWARD=1`（v1 叠加 F1 任务奖励）。train.py 有对应 CLI 参数并注入 runtime_env。
+
+### 11.3 关键机制与坑（源码级验证过的结论）
+
+- **v1 不传 `--use-opd`**：自定义 advantage 函数在 `compute_advantages_and_returns` 里 if/elif **替换**内置估计器（loss.py:758-761），之后内置 `apply_opd_kl_to_advantages` 仍会叠加（:809-816）→ 若同时传会双重惩罚。
+- **v1 的 `log_probs` 预计算前向默认被跳过**（actor.py `can_reuse_log_probs_in_loss`，`--use-opd` 是强制条件之一但会引入双重惩罚；`--get-mismatch-metrics` 强制但要绑定 `--custom-tis-function-path`，会引入 TIS 语义）→ advantage 函数用 `rollout_log_probs`（真实采样 logp，恰为逆 KL 蒙特卡洛项所需；观察块位置为 0 占位但被 loss_mask 屏蔽）。
+- `teacher_log_probs` 打包**只看数据是否存在**（rollout.py:860-861），不依赖 `--use-opd`；一路 DP 拆分/序列化/GPU 转移都有专门处理（rollout.py:900-922、`_ROLLOUT_DATA_TENSOR_DTYPES`、actor.py:283-298）。
+- **v2 零侵入 slime 的关键**：教师视图走标准 `tokens` 键（两条白名单 rollout.py:900-922 与 model.py:575-593 会**静默丢弃未知键**，所以不新增任何键）；学生/教师身份 = 交错排列的**奇偶位置**；教师 prompt 长度 = `total_lengths[i] − response_lengths[i]` 自然可得。
+- **v2 必须固定偶数 `--micro-batch-size`**（禁用 dynamic batch）：first-fit 打包可能拆散配对；固定偶数时交错对 (2i, 2i+1) 永不跨 micro-batch 边界。配对共享 `rollout_id` 保证同 step（dp_schedule.py:147-152）。
+- **v2 要求 CP=1、DP=1**（配对是位置性的）。TP=全部 GPU 时 DP 恒为 1。
+- 自定义 loss 缩放契约：返回值为**全步样本的 SUM**（内置 loss 用 `sum_of_sample_mean` 同一约定），外层 `× num_microbatches / step_global_batch_size × dp` 缩放；v2 每对计两次（双方视图同 JSD 值）以对齐"对所有 batch 条目求和"的约定。`--recompute-loss-function` 勿开（checkpoint 安全）。
+- 教师 logp 截取：`input_token_logprobs` 去首项（首 token 无上下文）后取 `[-response_length:]`——教师上下文须容纳特权 prompt + 完整轨迹（`--opd-teacher-context-length`），左截断不破坏对齐（响应在尾部）。
+- 观察块（搜索返回文本）位置：教师照常打分、学生 logp 为 0 占位（v1）或实值（v2 训练前向），但 loss_mask=0 → 不进 loss；v2 的 JSD 同样按 loss_mask 屏蔽。
+
+### 11.4 验证记录
+
+- 单测 `tests/test_opsd.py`（.venv 可跑；JSD 数值对 β=0/0.5/1 手工算例 + torch/numpy 一致性；convert 2N 交错结构；裁剪/归一化语义）
+- v1 冒烟：2 步 GRPO，`opd_reverse_kl ≈ 0.007` 进 advantage（纯蒸馏 rewards=0），教师服务器随训练退出被 kill
+- v2 冒烟：2 步，`train/opsd_jsd ≈ 0.0071 → 0.0079`（β=0 forward KL、裁剪 0.05 内）、grad_norm ~0.77、SMOKE_EXIT=0

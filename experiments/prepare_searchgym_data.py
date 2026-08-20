@@ -62,7 +62,14 @@ def build_dataset(data_dir: str, stage: int, max_samples=None, seed=42):
                     "ability": "fact-reasoning",
                     "reward_model": {
                         "style": "rule",
-                        "ground_truth": {"target": [str(item["answer"])]},
+                        # question/path_description feed the OPSD privileged
+                        # teacher prompt (experiments/opsd.py); the F1 reward
+                        # only reads target.
+                        "ground_truth": {
+                            "target": [str(item["answer"])],
+                            "question": item["question"],
+                            "path_description": item.get("path_description", ""),
+                        },
                     },
                 }
             )

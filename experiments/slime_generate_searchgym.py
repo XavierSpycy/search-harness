@@ -204,6 +204,31 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
     sample.loss_mask = loss_mask
     sample.prompt = prompt_text
 
+    # OPSD privileged view: teacher prompt = system + question + verified
+    # solution (+ reasoning path) + "<think>", followed by the EXACT same
+    # response tokens. Consumed by experiments/opsd.py — v1 sends it to the
+    # self-teacher server, v2 packs it as the teacher batch entry.
+    sample.teacher_tokens = None
+    label = getattr(sample, "label", None)
+    ground_truth = label.get("ground_truth") if isinstance(label, dict) else None
+    if isinstance(ground_truth, dict) and ground_truth.get("question") and ground_truth.get("target"):
+        from experiments.opsd import build_privileged_user_content
+
+        teacher_messages = [
+            {"role": "system", "content": SEARCHGYM_SYSTEM_PROMPT},
+            {"role": "user", "content": build_privileged_user_content(
+                ground_truth["question"],
+                ", ".join(map(str, ground_truth["target"])),
+                ground_truth.get("path_description"),
+            )},
+        ]
+        teacher_prompt_text = (
+            state.tokenizer.apply_chat_template(teacher_messages, tokenize=False, add_generation_prompt=True)
+            + "<think>"
+        )
+        teacher_prompt_tokens = state.tokenizer(teacher_prompt_text, add_special_tokens=False)["input_ids"]
+        sample.teacher_tokens = list(teacher_prompt_tokens) + response_token_ids
+
     if SEARCHGYM_CONFIGS["return_logprob"]:
         sample.rollout_log_probs = rollout_log_probs if rollout_log_probs else None
 
