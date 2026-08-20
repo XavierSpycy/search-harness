@@ -17,6 +17,14 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+# Data pipelines, experiment hooks (opsd/rewards/prepare_*) and their tests.
+# Everything under experiments/ and tests/ runs with core + dev + experiments;
+# slime itself is NOT a dependency (training env is built by
+# infra/build_slime_env.sh, see INFRA.zh-CN.md §3).
+experiments = [
+    "numpy>=1.26",
+    "datasets>=3.0",
+]
 mcp = [
     "mcp>=1.0,<2.0",
 ]

@@ -63,6 +63,10 @@ experiments/train.py（启动器）
 
 ## 3. 环境构建（通用流程）
 
+> **本节的可执行版是 `infra/build_slime_env.sh`**（幂等分阶段，失败重跑续断点，
+> 覆盖 3.1–3.5 全部步骤；GPU 架构/镜像等通过环境变量覆盖，见脚本头部）。
+> 本节保留手动步骤作为"为什么这样做"的参照。环境版本快照见 `infra/slime-env.lock`。
+
 ### 3.1 conda 环境
 ```bash
 conda create -p $ENV python=3.12 pip -c conda-forge -y
@@ -259,7 +263,7 @@ python experiments/train.py --dry-run
 ## 8. SearchGym 移植（两阶段，均已实现）
 
 ### 8.1 Phase 1：本地搜索 + 动作空间 + 奖励
-- Meilisearch 服务：单二进制；index `wiki`（primaryKey id）；**须设 `filterable-attributes: ["url"]`**（access 动作按 url 查全文）
+- Meilisearch 服务：单二进制；index `wiki`（primaryKey id）；**须设 `filterable-attributes: ["url"]`**（access 动作按 url 查全文）。训练机安装/建索引/语料来源一键走 `infra/bootstrap_data.sh meili`（+ `meili-start` 起服务；语料=官方 mini-wiki 的 wiki_with_urls.json，三选一来源见脚本头部）
 - 引擎：`src/search_harness/engines/search/meilisearch.py`（+access()）、`crawl/meilisearch.py`
 - rollout：`experiments/slime_generate_searchgym.py`（search/access/answer、`[Doc k](url):` 与 `>>>> Page n >>>>` 观察格式、`</think>` 两段式）
 - 奖励：`searchgym_f1_score`（set-based token F1 + bool 映射 + 中文字符集解析）
@@ -283,17 +287,49 @@ LLM 阶段走仓库 ChatCompletionsClient（任意 OpenAI 兼容端点；默认 
 
 ---
 
-## 9. 新机器 / 续跑清单
+## 9. 新机器 / 训练机 setup 清单
 
-**持久盘资产**（释放不丢）：conda 环境、全部源码、模型、数据、轮子、缓存。
-**系统盘资产**（释放即丢，需重建）：
+> 仓库里只有代码和数据管线；环境、模型、语料需要按本节引导。三个可执行锚点：
+> `infra/build_slime_env.sh`（环境，第 3 节的可执行版）、`infra/slime-env.lock`
+> （环境版本快照，漂移诊断用）、`infra/bootstrap_data.sh`（数据/模型/检索服务）。
+> 全部幂等分阶段、失败重跑即续。
 
-1. 系统 CUDA 12.1（镜像自带）→ 重做 3.2 的 CUDA_HOME 组装
-2. ray 会话（自动重建）
+### 9.1 从零引导（训练机）
+
+```bash
+# 前提：系统有 CUDA 12.1 开发工具（/usr/local/cuda 有 nvcc）、conda 可用、GitHub 可达
+git clone git@github.com:<org>/search-harness.git && cd search-harness
+
+# 1) 仓库轻依赖（venv：数据准备/单测/管线）
+bash infra/bootstrap_data.sh venv
+
+# 2) slime 训练环境（约半天；中断后重跑自动续）
+bash infra/build_slime_env.sh
+#    GPU 非 A800：CUDA_ARCHS=9.0 等覆盖（H100/H800=9.0）
+#    代理限速的云机器：NO_PROXY_BYPASS=1
+#    环境漂移诊断：pip freeze | diff - infra/slime-env.lock
+
+# 3) 模型 + 数据 + Meilisearch（断点可续；hf 走镜像 + 禁 Xet，见 4.3#6）
+bash infra/bootstrap_data.sh          # models / data / meili 依次执行
+#    语料：优先从旧机器 scp 22MB（bootstrap 头部说明），否则官方/自研管线生成
+
+# 4) 保持 Meilisearch 运行 + 冒烟
+bash infra/bootstrap_data.sh meili-start      # 单独终端
+python experiments/train.py --smoke --num-gpus 1 --experiment searchgym
+```
+
+### 9.2 持久盘资产（AutoDL 释放不丢）
+
+conda 环境、源码、模型、数据、轮子、pip 缓存、Meilisearch db。
+**系统盘资产**（释放即丢）：系统 CUDA 12.1（镜像自带）→ 重跑 `build_slime_env.sh`
+的 cuda_home 阶段即可；ray 会话自动重建。
+
+### 9.3 续跑复验
 
 ```bash
 conda activate $ENV
-python experiments/train.py --smoke      # 复验
+curl -s http://127.0.0.1:7700/health          # Meilisearch 在不在（不在则 meili-start）
+python experiments/train.py --smoke           # 复验
 ```
 
 ---
