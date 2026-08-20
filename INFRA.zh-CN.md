@@ -270,6 +270,29 @@ python experiments/train.py --smoke      # 直接复验
 - `tifffile requires numpy>=2.1`（图像库，与训练无关）
 - `deep_ep is not installed`（MoE 专用，dense 模型不需要）
 
-## 10. 待办 / 扩展计划
+## 10. SearchGym 移植（Phase 1 已完成）
+
+SearchGym（arXiv:2601.14615）的等价移植：合成语料 + Meilisearch 本地检索 + Search/Access 动作空间 + F1 奖励。
+
+| 组件 | 实现 | 状态 |
+|---|---|---|
+| Meilisearch 服务 | `$BASE/meilisearch`（v1.53.1 单二进制），index `wiki`，master key aSampleMasterKey；**需设 `filterable-attributes: ["url"]`**（access 动作按 url 查全文） | ✅ 冒烟通过 |
+| 语料 | SearchGym 仓库 tarball 自带 `mini-wiki/outputs/wiki/wiki_with_urls.json`（2966 文档，字段 title/abstract/content/url/id） | ✅ |
+| 检索引擎 | `src/search_harness/engines/search/meilisearch.py`（MeiliSearchEngine + access()）、`crawl/meilisearch.py`（MeiliCrawlEngine） | ✅ 56/56 测试 |
+| 训练数据 | `hkuzxc/SearchGym-test-data`（hf-mirror clone；**jsonl 是 Git LFS 指针，无 git-lfs 时用 `hf-mirror.com/datasets/.../resolve/main/<path>` 直接下载**）；stage1 31k / stage2 25k 条 | ✅ |
+| 数据转换 | `experiments/prepare_searchgym_data.py`（stage jsonl → slime parquet，system prompt 内置避免依赖 slime 环境） | ✅ |
+| rollout | `experiments/slime_generate_searchgym.py`（search/access/answer 动作、`[Doc k](url):` 与 `>>>> Page n >>>>` 观察格式、stop 标签含 `</think>` 的两段式生成） | ✅ 冒烟通过 |
+| 奖励 | `searchgym_f1_score`（set-based token F1 + bool_mapping True/False→yes/no + 中文字符集解析） | ✅ 单测 |
+| 训练预设 | `train.py --experiment searchgym`（lr 5e-6、kl 0.0、eps-clip 0.4、n_samples 8，对齐论文） | ✅ |
+
+**与原文的两处刻意偏差**（复现时注意）：
+1. 原文 AgentMemory 对网页记录用 short_text（100 字符）重建上下文，本移植用**完整分块内容**（更符合其 "full document inspection" 语义；如需严格对齐改 `_access_observation`）
+2. 原文按**每轮**计算 F1 奖励（token 级），slime 的 custom-rm 是**样本级**奖励（整个响应共享 advantage）——首版移植取样本级近似
+
+已知小问题（非致命）：slime 的 server_control 对 sglang `/v1/loads` 端点 500（版本细节，不影响训练）。
+
+## 11. 待办 / 扩展计划
+- [ ] SearchGym Phase 2：mini-wiki 数据构造管线移植（KG 合成→文档生成→可验证过滤→verbalization，`mini-wiki/scripts/`）
+- [ ] SearchGym 正式训练 + 对指标（mini_wiki_test + HotpotQA/TriviaQA 基准）
 - [ ] 复现 slime examples 的其他方法：`on_policy_distillation`（OPD）、multi_agent、retool、fully_async、coding_agent_rl
 - [ ] OPD：train.py 增加 `--use-opd` 参数组（sglang/megatron 两种教师模式）

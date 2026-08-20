@@ -49,6 +49,31 @@ FULL = {
     "save_interval": 20,
 }
 
+# Per-experiment overrides (SearchGym stage presets follow their paper
+# configs: n_samples 8, lr 5e-6, eps_clip 0.4, kl_ctl 0.0)
+EXPERIMENTS = {
+    "search-r1": {
+        "custom_generate": "slime_generate.generate",
+        "custom_rm": "slime_generate.reward_func",
+        "data_suffix": "nq_hotpotqa_train/train.parquet",
+        "n_samples_per_prompt": 8,
+        "lr": "1e-6",
+        "kl_coef": "0.001",
+        "eps_clip": "0.2",
+        "eps_clip_high": "0.28",
+    },
+    "searchgym": {
+        "custom_generate": "slime_generate_searchgym.generate",
+        "custom_rm": "slime_generate_searchgym.reward_func",
+        "data_suffix": "data/searchgym/stage1/train.parquet",
+        "n_samples_per_prompt": 8,
+        "lr": "5e-6",
+        "kl_coef": "0.0",
+        "eps_clip": "0.4",
+        "eps_clip_high": "0.4",
+    },
+}
+
 
 def parse_model_args(script: Path):
     """Extract the MODEL_ARGS=(...) block from a slime model script."""
@@ -66,6 +91,7 @@ def parse_model_args(script: Path):
 
 def build_train_args(args, paths, model_args):
     """Assemble the argument list for slime's train.py."""
+    exp = EXPERIMENTS[args.experiment]
     train_args = [
         "--actor-num-nodes", "1",
         "--actor-num-gpus-per-node", str(args.num_gpus),
@@ -99,16 +125,16 @@ def build_train_args(args, paths, model_args):
         "--rollout-temperature", "1",
         # GRPO
         "--advantage-estimator", "grpo",
-        "--use-kl-loss", "--kl-loss-coef", "0.001",
+        "--use-kl-loss", "--kl-loss-coef", exp["kl_coef"],
         "--kl-loss-type", "low_var_kl",
         "--entropy-coef", "0.0",
-        "--eps-clip", "0.2",
-        "--eps-clip-high", "0.28",
+        "--eps-clip", exp["eps_clip"],
+        "--eps-clip-high", exp["eps_clip_high"],
         # optimizer
         "--optimizer", "adam",
         "--use-stateless-adam",
         "--no-save-optim",
-        "--lr", "1e-6",
+        "--lr", exp["lr"],
         "--lr-decay-style", "constant",
         "--weight-decay", "0.01",
         "--adam-beta1", "0.9",
@@ -135,8 +161,8 @@ def build_train_args(args, paths, model_args):
         "--attention-softmax-in-fp32",
         "--attention-backend", "flash",
         # this repo's custom rollout + reward
-        "--custom-generate-function-path", "slime_generate.generate",
-        "--custom-rm-path", "slime_generate.reward_func",
+        "--custom-generate-function-path", exp["custom_generate"],
+        "--custom-rm-path", exp["custom_rm"],
     ]
     if args.sglang_attention_backend:
         train_args += ["--sglang-attention-backend", args.sglang_attention_backend]
@@ -146,7 +172,9 @@ def build_train_args(args, paths, model_args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--smoke", action="store_true", help="2 GRPO iterations, no checkpoints")
-    parser.add_argument("--data", default=None, help="training parquet (default: BASE/data/nq_hotpotqa_train/train.parquet)")
+    parser.add_argument("--experiment", choices=list(EXPERIMENTS), default="search-r1",
+                        help="preset: data path, custom generate/reward module, GRPO hyperparams")
+    parser.add_argument("--data", default=None, help="training parquet (default: preset-specific)")
     parser.add_argument("--num-rollout", type=int, default=None)
     parser.add_argument("--rollout-batch-size", type=int, default=None)
     parser.add_argument("--n-samples-per-prompt", type=int, default=None)
@@ -168,14 +196,15 @@ def main():
     args = parser.parse_args()
 
     base = Path(args.base)
+    exp = EXPERIMENTS[args.experiment]
     paths = {
         "slime": base / "slime",
         "conda_env": base / "conda-envs" / "slime",
         "megatron": base / "Megatron-LM",
         "model": base / "models" / "Qwen2.5-3B",
         "ref_load": base / "models" / "Qwen2.5-3B_torch_dist",
-        "save": base / "ckpts" / "search-r1-qwen2.5-3b",
-        "data": Path(args.data) if args.data else base / "data" / "nq_hotpotqa_train" / "train.parquet",
+        "save": base / "ckpts" / f"{args.experiment}-qwen2.5-3b",
+        "data": Path(args.data) if args.data else base / exp["data_suffix"],
     }
     required = {k: v for k, v in paths.items() if k != "save"}
     missing = [f"{name}: {path}" for name, path in required.items() if not path.exists()]

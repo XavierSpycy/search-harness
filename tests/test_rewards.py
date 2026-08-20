@@ -10,6 +10,7 @@ from experiments.rewards import (
     compute_score_em,
     extract_solution,
     is_valid_sequence,
+    searchgym_f1_score,
 )
 
 
@@ -100,6 +101,22 @@ def test_search_r1_format_reward():
     invalid_msg = {"role": "assistant", "content": "no tags here"}
     assert reward.outcome_reward(_trajectory({"messages": [invalid_msg]})) == 0.0
     assert reward.outcome_reward(_trajectory({})) == 0.0
+
+
+def test_searchgym_f1_score():
+    assert searchgym_f1_score("May 16, 2005", "May 16, 2005") == 1.0
+    # set-based token F1: subset answers score proportionally
+    assert searchgym_f1_score("mRNA", "messenger RNA (mRNA)") > 0.0
+    assert searchgym_f1_score("totally different", "mRNA") == 0.0
+    # bool mapping (True/False -> yes/no)
+    assert searchgym_f1_score("True", "yes") == 1.0
+    assert searchgym_f1_score("yes", "True") == 1.0
+    # numeric answers: punctuation becomes a token split (set-based F1),
+    # so identical formatting scores 1.0, differently formatted numbers 0.0
+    assert searchgym_f1_score("43,271", "43,271") == 1.0
+    assert searchgym_f1_score("43,271", "43271") == 0.0
+    # chinese character-set parsing: subset answers get partial credit
+    assert abs(searchgym_f1_score("北京", "北京市") - 0.8) < 1e-9
 
 
 def test_em_reward_matches_eval_semantics():
