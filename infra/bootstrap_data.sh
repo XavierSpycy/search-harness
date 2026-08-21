@@ -156,7 +156,8 @@ EOF
   fi
   curl -sf -X POST "$URL/indexes" -H "$AUTH" -H "Content-Type: application/json" \
     -d '{"uid":"wiki","primaryKey":"id"}' >/dev/null || true
-  # access 动作按 url 过滤查全文的硬前提
+  # access 走客户端缓存（search 时 url→全文），不依赖此配置；保留便于
+  # 运维调试时按 url 过滤查询
   curl -sf -X PUT "$URL/indexes/wiki/settings/filterable-attributes" -H "$AUTH" \
     -H "Content-Type: application/json" -d '["url"]' >/dev/null
   curl -sf -X POST "$URL/indexes/wiki/documents" -H "$AUTH" \

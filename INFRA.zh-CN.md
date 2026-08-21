@@ -263,7 +263,7 @@ python experiments/train.py --dry-run
 ## 8. SearchGym 移植（两阶段，均已实现）
 
 ### 8.1 Phase 1：本地搜索 + 动作空间 + 奖励
-- Meilisearch 服务：单二进制；index `wiki`（primaryKey id）；**须设 `filterable-attributes: ["url"]`**（access 动作按 url 查全文）。训练机安装/建索引/语料来源一键走 `infra/bootstrap_data.sh meili`（+ `meili-start` 起服务；语料=官方 mini-wiki 的 wiki_with_urls.json，三选一来源见脚本头部）
+- Meilisearch 服务：单二进制；index `wiki`（primaryKey id）。access 动作走**客户端缓存**（search 时 url→全文内容存入引擎，access 直接查缓存，不发服务端 filter 查询），与官方 SearchGym 客户端一致，**无需**依赖索引的 `filterable-attributes` 配置（bootstrap 仍会顺手设 `["url"]`，仅供运维调试按 url 过滤）。训练机安装/建索引/语料来源一键走 `infra/bootstrap_data.sh meili`（+ `meili-start` 起服务；语料=官方 mini-wiki 的 wiki_with_urls.json，三选一来源见脚本头部）
 - 引擎：`src/search_harness/engines/search/meilisearch.py`（+access()）、`crawl/meilisearch.py`
 - rollout：`experiments/slime_generate_searchgym.py`（search/access/answer、`[Doc k](url):` 与 `>>>> Page n >>>>` 观察格式、`</think>` 两段式）
 - 奖励：`searchgym_f1_score`（set-based token F1 + bool 映射 + 中文字符集解析）
