@@ -167,7 +167,7 @@ assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 ### 4.2 构建链
 | # | 现象 | 根因 | 解法 | 分类 |
 |---|---|---|---|---|
-| 1 | apex 拒 12.1 nvcc + 12.9 torch | apex 硬检查 nvcc == torch CUDA 版本 | 注释 `check_cuda_torch_binary_vs_bare_metal`（12.x minor 兼容实测通过） | 版本依赖 |
+| 1 | apex 拒 12.1 nvcc + 12.9 torch | apex 硬检查 nvcc == torch CUDA 版本 | **锚定调用行**注释 `check_cuda_torch_binary_vs_bare_metal(`（无锚全局替换会把 def 行改坏 → SyntaxError；改后 `py_compile` 护栏。12.x minor 兼容实测通过） | 版本依赖 |
 | 2 | TE 报 "Could not find ... torch lib" | TE 2.16 拆三包，`--no-deps` 漏装 torch 包（仅 sdist） | 完整装 `transformer_engine[pytorch]==2.16.1` | 版本依赖 |
 | 3 | 运行期 `libcudnn.so.9 not found` | 运行库在 pip 轮子目录 | 激活钩子（3.4） | 普遍 |
 | 4 | TMS 构建读不到 TMS_CUDA_MAJOR | pip 子进程环境丢失变量 | 命令前缀直传 | 普遍 |

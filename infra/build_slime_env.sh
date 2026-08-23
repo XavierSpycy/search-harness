@@ -359,9 +359,12 @@ if ! done_marker apex; then
     git clone https://github.com/NVIDIA/apex.git "$BASE_DIR/apex-src"
   fi
   ( cd "$BASE_DIR/apex-src" && git checkout 10417aceddd7d5d05d7cbf7b0fc2daad1105f8b4 )
-  # 12.1 nvcc + 12.9 torch 会触发硬检查；minor 版本兼容实测通过（INFRA 4.2#1）
-  sed -i 's/check_cuda_torch_binary_vs_bare_metal/# check_cuda_torch_binary_vs_bare_metal/' \
+  # 12.1 nvcc + 12.9 torch 会触发硬检查；minor 版本兼容实测通过（INFRA 4.2#1）。
+  # 只锚定「调用行」注释（^缩进 + 函数名 + 左括号）：无锚全局替换会把 def 行
+  # 也改成 `def # check...` → SyntaxError；已注释行不匹配，幂等可重跑
+  sed -i -E 's/^([[:space:]]*)(check_cuda_torch_binary_vs_bare_metal\()/\1# \2/' \
     "$BASE_DIR/apex-src/setup.py"
+  python -m py_compile "$BASE_DIR/apex-src/setup.py"   # 语法护栏
   pip install -v --no-build-isolation --no-cache-dir \
     --config-settings "--build-option=--cpp_ext --cuda_ext --parallel 8" \
     "$BASE_DIR/apex-src"
