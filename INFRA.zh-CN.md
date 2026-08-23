@@ -182,6 +182,7 @@ assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 | 4 | git clone 大仓库 index-pack 损坏 | 代理损坏 git 传输 | codeload tarball + git init 重建 | 机器特定 |
 | 5 | nvidia.com 直连 404 | geo 重定向到 .cn 镜像（缺文件） | 走代理访问 .com 或查目录列表核对版本号 | 机器特定 |
 | 6 | `hf download` 大权重缺失/`CAS Client Error ... 401`（且管道吞掉退出码假装成功） | HF Xet 存储后端（cas-server.xethub.hf.co）401 | `HF_HUB_DISABLE_XET=1` 走经典下载路径；下载命令**不要用管道**（`cmd | tail` 的退出码是 tail 的），事后校验 `*.safetensors` 落盘 | 普遍 |
+| 7 | HF 端点选择 | 官方 huggingface.co 部分网络不可达，镜像可用但非正版 | bootstrap 脚本默认**探测**：官方优先（8s 超时），不可达退回 hf-mirror；显式 `HF_ENDPOINT` 原样使用（可强制任一） | 机器特定 |
 
 ### 4.4 运行时依赖
 | # | 现象 | 根因 | 解法 | 分类 |
@@ -224,7 +225,8 @@ python experiments/prepare_data.py \
   --data-sources nq,hotpotqa --max-samples 200
 # schema：prompt = [{"role":"user","content": make_prefix(q)}]
 #         reward_model = {"style":"rule","ground_truth":{"target":[...]}}
-# HF 不稳时：HF_ENDPOINT=https://hf-mirror.com
+# HF 端点默认探测：官方可达用官方，否则自动退回 hf-mirror；
+# 也可显式 HF_ENDPOINT=https://hf-mirror.com 强制镜像
 ```
 
 ### 5.2 SearchGym（现成数据集）

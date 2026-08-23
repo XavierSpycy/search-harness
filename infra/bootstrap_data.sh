@@ -13,7 +13,8 @@
 #   BASE_DIR    工作根目录（默认 $HOME/autodl-fs；需与 build_slime_env.sh 一致）
 #   ENV         slime conda 环境前缀（默认 $BASE_DIR/conda-envs/slime）
 #   VENV        仓库 venv 路径（默认 <本仓库>/.venv）
-#   HF_ENDPOINT HuggingFace 镜像（默认 https://hf-mirror.com；直连可置 https://huggingface.co）
+#   HF_ENDPOINT HuggingFace 端点（默认探测：官方 huggingface.co 优先，8s 不可达
+#             退回 https://hf-mirror.com；显式指定则原样使用不探测）
 #   MEILI_MASTER_KEY Meilisearch 密钥（默认 aSampleMasterKey，与 rollout 默认一致）
 #
 # 语料（mini-wiki）注意：官方语料由 SearchGym 的 LLM 管线生成，不在任何公开
@@ -35,7 +36,15 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 BASE_DIR=${BASE_DIR:-"$HOME/autodl-fs"}
 ENV=${ENV:-"$BASE_DIR/conda-envs/slime"}
 VENV=${VENV:-"$REPO_ROOT/.venv"}
-HF_ENDPOINT=${HF_ENDPOINT:-"https://hf-mirror.com"}
+# HF 端点探测：官方 huggingface.co 优先（正版，非镜像），短超时不可达退回
+# hf-mirror（INFRA 4.3#7）；显式指定 HF_ENDPOINT 时原样使用不探测
+if [[ -z "${HF_ENDPOINT:-}" ]]; then
+  if curl -sf --max-time 8 https://huggingface.co/api/health -o /dev/null; then
+    HF_ENDPOINT="https://huggingface.co"; echo "HF 端点：官方 huggingface.co（探测可达）"
+  else
+    HF_ENDPOINT="https://hf-mirror.com"; echo "HF 端点：hf-mirror.com（官方不可达，退回镜像）"
+  fi
+fi
 MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-"aSampleMasterKey"}
 export BASE_DIR ENV VENV HF_ENDPOINT MEILI_MASTER_KEY
 # Xet 存储后端 401（INFRA 4.3#6）：默认禁用，走经典下载路径
