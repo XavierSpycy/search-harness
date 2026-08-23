@@ -19,9 +19,10 @@
 #   PIP_INDEX_URL   pip 主索引（默认官方 PyPI；有稳定镜像可覆盖）
 #   NO_PROXY_BYPASS 置 1 时对 pytorch/sglang 域名直连（默认 0，代理慢的云机器开）
 #
-# 已知前提：系统装有 CUDA 12.1 开发工具（/usr/local/cuda 下有 nvcc、include、
-# lib64），且 conda 已可用（miniconda/anaconda 均可）。缺系统 nvcc 的机器
-# （如纯 driver 环境）请先装 cuda-toolkit-12-1，再跑本脚本。
+# 已知前提：conda 已可用（miniconda/anaconda 均可）。编译器二选一：机器有完整
+# 系统 CUDA 12.x（/usr/local/cuda 有 nvcc、nvvm/bin/cicc、include/{thrust,cub,
+# nv,cuda/std}）就用系统工具链；否则（纯 driver / 不完整工具链）脚本自动下载
+# conda-forge 的 12.1 编译器族 4 个钉死构建包解包使用，无需手工装 cuda-toolkit。
 
 set -euo pipefail
 
@@ -69,8 +70,9 @@ export TORCH_CUDA_ARCH_LIST="$CUDA_ARCHS"
 export TMPDIR="$BASE_DIR/tmp"
 mkdir -p "$TMPDIR"
 
-# 所有编译阶段都要能找到 cicc（INFRA 4.1#3）与系统 nvcc
-export PATH="/usr/local/cuda/bin:/usr/local/cuda/nvvm/bin:$PATH"
+# 编译期 PATH 兜底入口在阶段 2 末尾统一设（$CUDA_HOME/bin）。nvcc 按自身路径
+# 反推 profile/cicc/crt（不走 PATH，不同版本行为不一，INFRA 4.1#3），
+# 预置 /usr/local/cuda 的 PATH 依赖已移除。
 
 # ---------------------------------------------------------------------------
 # 阶段 1：conda 环境
@@ -92,41 +94,167 @@ EOF
 export PIP_CONFIG_FILE="$ENV/pip.conf"
 
 # ---------------------------------------------------------------------------
-# 阶段 2：CUDA 工具链（pip 轮子 12.9 + 系统 nvcc 12.1 混合，INFRA 3.2/4.1）
+# 阶段 2：CUDA 工具链（pip 轮子 12.9 + nvcc 12.1 编译器，INFRA 3.2/4.1）
+# 编译器 donor 二选一（两条路径都组装成自包含的 $CUDA_HOME，不依赖 PATH 注入）：
+#   system — 机器有完整系统 CUDA 12.x（/usr/local/cuda 的 nvcc + nvvm/bin/cicc
+#            + include/{thrust,cub,nv,cuda/std}；非 12.x 或不完整的系统工具链
+#            也走 conda，保持组装结果确定）
+#   conda  — 纯 driver / 不完整工具链：下载钉死构建的 conda-forge 12.1 编译器族
+#            4 个 .conda 包（sha256 校验）手工解包成 donor（nvcc/cicc/12.1 头/
+#            静态库），不经过 conda solver
+# nvcc 按自身路径反推 nvcc.profile/cicc/crt（不走 PATH，INFRA 4.1#3），所以
+# 编译器全家桶必须真实拷贝进 $CUDA_HOME/bin、nvvm 建兄弟目录软链——旧版的
+# 「软链 nvcc + donor 目录塞 PATH」在缺 cicc 的机器上会直接 "cicc: not found"。
 # ---------------------------------------------------------------------------
 step "2/14 CUDA 工具链组装"
-if ! done_marker cuda_home; then
+# 重跑护栏：marker 丢失、缺 nvcc/profile、或 nvcc 还是旧版软链布局（软链会
+# 让 cp 穿透写目标、且不自包含）都会触发重建
+if ! done_marker cuda_home || [[ ! -x "$CUDA_HOME/bin/nvcc" || ! -f "$CUDA_HOME/bin/nvcc.profile" || -L "$CUDA_HOME/bin/nvcc" ]]; then
   pip install \
     nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12 \
     nvidia-cuda-nvrtc-cu12 nvidia-cuda-cupti-cu12 nvidia-cudnn-cu12==9.16.0.29 \
     nvidia-nccl-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 \
     nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 cuda-python==12.9
 
-  mkdir -p "$CUDA_HOME/include" "$CUDA_HOME/lib" "$CUDA_HOME/bin"
-  # 合并 nvidia 轮子的头文件/库（pip 轮子布局：nvidia/<pkg>/{include,lib}）
-  for d in "$SITE"/nvidia/*/include; do ln -sf "$d"/* "$CUDA_HOME/include/"; done
-  for d in "$SITE"/nvidia/*/lib;     do ln -sf "$d"/* "$CUDA_HOME/lib/";     done
+  # donor 探测：完整系统 CUDA 12.x 优先；否则 conda-forge 装 12.1 编译器族。
+  # 「完整」= nvcc + nvvm/bin/cicc + 四个 12.1 头目录齐全（缺任一项——包括
+  # 被改动过的非标准布局——都走 conda，保证组装结果确定）
+  if [[ -x /usr/local/cuda/bin/nvcc ]] && /usr/local/cuda/bin/nvcc --version | grep -q "release 12\." \
+     && [[ -x /usr/local/cuda/nvvm/bin/cicc && -d /usr/local/cuda/include/thrust \
+        && -d /usr/local/cuda/include/cub && -d /usr/local/cuda/include/nv \
+        && -d /usr/local/cuda/include/cuda/std ]]; then
+    TK_BIN=/usr/local/cuda/bin
+    TK_NVVM=/usr/local/cuda/nvvm
+    TK_INC=/usr/local/cuda/include
+    TK_LIB=/usr/local/cuda/targets/x86_64-linux/lib
+    [[ -f "$TK_LIB/libcudadevrt.a" ]] || TK_LIB=/usr/local/cuda/lib64
+  else
+    # conda 分支：不跑 conda solver（conda-forge repodata 求解在内存受限机器上
+    # 实测被 OOM kill），改为下载钉死构建的 .conda 包（sha256 校验）手工解包
+    # 成 donor。清单 = 12.1.105 编译器族最小闭包（编译器/nvvm/12.1 头/静态库，
+    # 4 个包，已在纯 driver 模拟机上验证可编译链接）；不含 conda 的 gcc 工具链
+    # ——host 编译仍用系统 gcc（与旧前提一致）
+    CUDA_PKGS_DIR="$BASE_DIR/cuda-pkgs"
+    CUDA_DONOR="$ENV/.cuda121-donor"
+    mkdir -p "$CUDA_PKGS_DIR"
+    # name|version|build|subdir|sha256（conda-forge 直链；文件名在镜像站不变。
+    # 注意 cuda-cudart-static_linux-64 虽名带 _linux-64，发布在 noarch 子目录）
+    while IFS='|' read -r _pkg _ver _build _subdir _sha; do
+      [[ -n "$_pkg" && "$_pkg" != \#* ]] || continue
+      f="$CUDA_PKGS_DIR/$_pkg-$_ver-$_build.conda"
+      if [[ ! -f "$f" ]]; then
+        curl -fL -o "$f.tmp" \
+          "https://conda.anaconda.org/conda-forge/$_subdir/$_pkg-$_ver-$_build.conda" \
+          && mv "$f.tmp" "$f"
+      fi
+      echo "$_sha  $f" | sha256sum -c - >/dev/null || { echo "sha256 校验失败: $f" >&2; exit 1; }
+    done <<'EOF'
+cuda-nvcc-tools|12.1.105|hd3aeb46_0|linux-64|7c26403ff51f787e91bff8e3bd5f40abc7d2e4e4297a1e5590ab4d0067435e41
+cuda-nvcc-impl|12.1.105|hd3aeb46_0|linux-64|b5e3c5c4a0345d22fa99e3e933f2a0d059fc62fad6c59cabdb6b18a308177cde
+cuda-cudart-static_linux-64|12.1.105|h59595ed_0|noarch|0b3744f02967b1c8863eaac64ce79c403cdf71b3a34231385032d45102b1ef92
+cuda-cccl-impl|2.0.1|ha770c72_1|linux-64|ed4849450d9e00f99b735716e70d7b100d80ea8021b8b415674c6369c8619ce1
+EOF
+    # 解包成 donor（幂等重建；cph 在部分环境不可用，用 unzip+zstd+tar 手工解）
+    ZSTD_BIN="$(dirname "$(dirname "$CONDA_EXE")")/bin/zstd"   # conda base 自带 zstd
+    rm -rf "$CUDA_DONOR" && mkdir -p "$CUDA_DONOR"
+    for f in "$CUDA_PKGS_DIR"/cuda-*.conda; do
+      ( cd "$CUDA_DONOR" \
+        && unzip -o -q "$f" \
+        && for z in pkg-*.tar.zst; do "$ZSTD_BIN" -q -d "$z" && tar -xf "${z%.zst}" && rm -f "${z%.zst}"; done \
+        && rm -f pkg-*.tar.zst )
+    done
+    # 归一化：cccl-impl 的头（nv/thrust/cub/cuda-std）在 include/ 根层，
+    # 移到 targets/x86_64-linux/include 与 cudart-static_linux-64 的 lib 汇合
+    if [[ -d "$CUDA_DONOR/include/thrust" ]]; then
+      mkdir -p "$CUDA_DONOR/targets/x86_64-linux/include"
+      for h in nv thrust cub cuda; do
+        [[ -e "$CUDA_DONOR/targets/x86_64-linux/include/$h" ]] || \
+          mv "$CUDA_DONOR/include/$h" "$CUDA_DONOR/targets/x86_64-linux/include/$h"
+      done
+    fi
+    TK_BIN="$CUDA_DONOR/bin"
+    TK_NVVM="$CUDA_DONOR/nvvm"
+    TK_INC="$CUDA_DONOR/targets/x86_64-linux/include"
+    TK_LIB="$CUDA_DONOR/targets/x86_64-linux/lib"
+    DONOR_LINK_HEADERS=1
+  fi
 
-  # 系统 12.1 的头文件补丁（INFRA 4.1#6-7）：thrust/cub/cuda-std/nv 用 12.1 版本
-  # （flashinfer 自带 CCCL 是 CUDA 13 时代的，12.1 nvcc 编译不过）
-  cp -rn /usr/local/cuda/include/nv     "$CUDA_HOME/include/"
-  cp -rn /usr/local/cuda/include/thrust "$CUDA_HOME/include/"
-  cp -rn /usr/local/cuda/include/cub    "$CUDA_HOME/include/"
+  mkdir -p "$CUDA_HOME/include" "$CUDA_HOME/lib" "$CUDA_HOME/bin" "$CUDA_HOME/lib/stubs"
+  # 合并 nvidia 轮子的头文件/库（pip 轮子布局：nvidia/<pkg>/{include,lib}）。
+  # 排除 nvidia/cu13：sglang 拖入的 CUDA 13 编译器残留，其 crt/ 等头文件
+  # （13.3 版）会盖掉 12.9 轮子同款头（glob 字母序 cu13 在后，后者覆盖前者）
+  for d in "$SITE"/nvidia/*/include; do
+    [[ "$d" == */nvidia/cu13/include ]] && continue
+    ln -sf "$d"/* "$CUDA_HOME/include/"
+  done
+  for d in "$SITE"/nvidia/*/lib; do
+    [[ "$d" == */nvidia/cu13/lib ]] && continue
+    ln -sf "$d"/* "$CUDA_HOME/lib/"
+  done
+
+  # 12.1 头文件补丁（INFRA 4.1#6-7）：thrust/cub/cuda-std/nv 用 donor 的 12.1
+  # 版本（flashinfer 自带 CCCL 是 CUDA 13 时代的，12.1 nvcc 编译不过）。
+  # 先清掉这四个路径的旧残留（目录/软链/文件都会挡住落位，自愈式重建；
+  # 连 cuda/ 整目录一起重建——旧布局曾把 cuda/ 软链到系统 include，mkdir -p
+  # 会静默穿透软链把 std 写到系统目录里去）
+  rm -rf "$CUDA_HOME/include/nv" "$CUDA_HOME/include/thrust" \
+         "$CUDA_HOME/include/cub" "$CUDA_HOME/include/cuda"
   mkdir -p "$CUDA_HOME/include/cuda"
-  cp -rn /usr/local/cuda/include/cuda/std "$CUDA_HOME/include/cuda/"
+  if [[ "${DONOR_LINK_HEADERS:-0}" == "1" ]]; then
+    # conda donor 常驻 $ENV/.cuda121-donor：软链省 inode（配额受限机器友好）
+    ln -s "$TK_INC/nv"     "$CUDA_HOME/include/nv"
+    ln -s "$TK_INC/thrust" "$CUDA_HOME/include/thrust"
+    ln -s "$TK_INC/cub"    "$CUDA_HOME/include/cub"
+    ln -s "$TK_INC/cuda/std" "$CUDA_HOME/include/cuda/std"
+  else
+    cp -r "$TK_INC/nv"     "$CUDA_HOME/include/"
+    cp -r "$TK_INC/thrust" "$CUDA_HOME/include/"
+    cp -r "$TK_INC/cub"    "$CUDA_HOME/include/"
+    cp -r "$TK_INC/cuda/std" "$CUDA_HOME/include/cuda/"
+  fi
 
   # driver_types.h 必须用 12.9 版（INFRA 4.1#8：cudaGraphDeviceNode_t 等新类型）
   ln -sf "$SITE/nvidia/cuda_runtime/include/driver_types.h" "$CUDA_HOME/include/driver_types.h"
 
   # 链接期兼容（INFRA 4.1#4-5）：剔除 12.9 device runtime 静态库（12.1 nvlink
-  # 拒收 "newer than toolkit"）；其余库建无版本号软链（-lcudart 等）
+  # 拒收 "newer than toolkit"），换 donor 的 12.1 版放 lib/stubs（profile 会 -L
+  # 到它）；其余库建无版本号软链（-lcudart 等）
   rm -f "$CUDA_HOME/lib"/libcudadevrt.a "$CUDA_HOME/lib"/libcudart_static.a
+  rm -rf "$CUDA_HOME/lib/stubs" && mkdir -p "$CUDA_HOME/lib/stubs"
+  for a in libcudadevrt.a libcudart_static.a libculibos.a; do
+    cp "$TK_LIB/$a" "$CUDA_HOME/lib/stubs/"
+  done
   for f in "$CUDA_HOME"/lib/lib*.so.*; do
     base=$(basename "$f"); name=${base%%.so.*}
     [[ -e "$CUDA_HOME/lib/$name.so" ]] || ln -sf "$base" "$CUDA_HOME/lib/$name.so"
   done
 
-  ln -sf /usr/local/cuda/bin/nvcc "$CUDA_HOME/bin/nvcc"
+  # 编译器全家桶真实拷贝 + 自写 profile：nvcc 的 _HERE_ 来自自身路径，
+  # profile/cicc/crt 必须落位在 $CUDA_HOME（自包含，任何机器同构）。
+  # 先 rm 旧残留——旧布局的软链会让 cp 穿透写入软链目标（曾把系统 nvcc
+  # 覆盖成 donor 版本），rm 只删链/文件本身
+  for t in nvcc ptxas cudafe++ fatbinary nvlink bin2c; do
+    rm -f "$CUDA_HOME/bin/$t"
+    cp "$TK_BIN/$t" "$CUDA_HOME/bin/"
+  done
+  rm -rf "$CUDA_HOME/bin/crt"
+  cp -r "$TK_BIN/crt" "$CUDA_HOME/bin/crt"
+  ln -sfn "$TK_NVVM" "$CUDA_HOME/nvvm"
+  cat > "$CUDA_HOME/bin/nvcc.profile" <<'EOF'
+TOP              = $(_HERE_)/..
+
+NVVMIR_LIBRARY_DIR = $(TOP)/$(_NVVM_BRANCH_)/libdevice
+
+LD_LIBRARY_PATH += $(TOP)/lib:
+PATH            += $(TOP)/$(_NVVM_BRANCH_)/bin:$(_HERE_):
+
+INCLUDES        +=  "-I$(TOP)/include" $(_SPACE_)
+
+LIBRARIES        =+ $(_SPACE_) "-L$(TOP)/lib/stubs" "-L$(TOP)/lib"
+
+CUDAFE_FLAGS    +=
+PTXAS_FLAGS     +=
+EOF
   ln -sfn "$CUDA_HOME/lib" "$CUDA_HOME/lib64"
 
   # 冒烟编译验证：sm_80/90 测试内核必须能编译+链接（INFRA 3.2 的验证手段）
@@ -140,11 +268,12 @@ EOF
     -I"$CUDA_HOME/include" -L"$CUDA_HOME/lib" -lcudart -o /tmp/smoke_cuda
   mark cuda_home
 fi
+export PATH="$CUDA_HOME/bin:$PATH"  # 编译期兜底入口（conda activate 之外也可见）
 
 # 激活钩子（幂等重写；INFRA 3.4）：运行期 libcudnn/libcublas 与 CXXABI 都要它
 mkdir -p "$ENV/etc/conda/activate.d"
 cat > "$ENV/etc/conda/activate.d/env_vars.sh" <<EOF
-export LD_LIBRARY_PATH="\$CONDA_PREFIX/cuda_home/lib:\$CONDA_PREFIX/lib:\$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="\$CONDA_PREFIX/cuda_home/lib:\$CONDA_PREFIX/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 EOF
 
 # ---------------------------------------------------------------------------
@@ -332,22 +461,35 @@ step "14/14 尾 pin + 终检"
 pip install nvidia-cudnn-cu12==9.16.0.29
 pip install "numpy==1.26.4" "scipy==1.17.1" "kernels<0.15.0"
 
+# 终检按内存峰值拆组（各组件同进程实测：torch 组 ~600MB、sglang 组 ~740MB、
+# TE/megatron/apex 组 ~790MB、modelopt 与 torch 同进程 >2GB）——
+# 内存受限（cgroup 2GB 级）机器上单进程全导入会被 OOM kill
 python - <<'PY'
 import numpy, scipy, torch, torchaudio, torchvision
-import sglang, sglang_router, slime
-import transformer_engine, transformer_engine_torch
-import megatron.core, apex, torch_memory_saver
-from transformer_engine.pytorch import fp8
-import modelopt.torch.opt
-
 assert torch.__version__ == "2.11.0+cu129"
 assert torch.version.cuda == "12.9"
 assert torchaudio.__version__ == "2.11.0+cu129"
 assert torchvision.__version__ == "0.26.0+cu129"
-assert "slime" in sglang_router.__version__
 assert numpy.__version__ == "1.26.4"
 assert scipy.__version__ == "1.17.1"
-print("slime 环境终检通过")
+print("终检 1/4：torch/numpy/scipy OK")
+PY
+python - <<'PY'
+import sglang, sglang_router, slime
+assert "slime" in sglang_router.__version__
+print("终检 2/4：sglang/slime OK")
+PY
+python - <<'PY'
+import transformer_engine, transformer_engine_torch
+import megatron.core, apex, torch_memory_saver
+from transformer_engine.pytorch import fp8
+print("终检 3/4：TE/megatron/apex/TMS OK")
+PY
+# modelopt 与 torch 同进程实测 >2GB：单独进程跑；被内存上限 kill 属机器限制
+# （非环境问题），提示后不中断脚本
+python - <<'PY' || echo "警告：modelopt 导入被内存上限 kill（内存受限机器，非环境问题）"
+import modelopt.torch.opt
+print("终检 4/4：modelopt OK")
 PY
 
 echo

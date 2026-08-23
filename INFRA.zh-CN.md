@@ -76,7 +76,12 @@ conda activate $ENV
 
 ### 3.2 CUDA 工具链：混合方案（关键设计，见 4.1）
 
-编译器用系统 nvcc 12.1；头文件/库用 pip 的 `nvidia-*-cu12` 轮子（12.9）合并成一个 `CUDA_HOME`。**不需要** conda 装完整 CUDA（nvidia conda 频道无国内镜像、极慢）。
+运行时库/头文件用 pip 的 `nvidia-*-cu12` 轮子（12.9），编译器用 **12.1 nvcc**，合并成一个**自包含**的 `CUDA_HOME`。编译器 donor 自动二选一：
+
+1. **system**：机器有完整系统 CUDA 12.x（`/usr/local/cuda` 有 nvcc、`nvvm/bin/cicc`、`include/{thrust,cub,nv,cuda/std}` 四个头目录齐全；缺任一项走 conda）——直接取材；
+2. **conda**：纯 driver / 不完整工具链的机器——**不跑 conda solver**（conda-forge repodata 求解在内存受限机器上实测被 OOM kill），改为下载钉死构建的 **4 个 .conda 包**（cuda-nvcc-tools / cuda-nvcc-impl / cuda-cudart-static_linux-64 / cuda-cccl-impl，12.1.105，sha256 校验）+ `unzip`+`zstd`+`tar` 手工解包成 donor `$ENV/.cuda121-donor`。文件名在镜像站不变，可把直链域名换成任何 conda-forge 镜像（如清华）。勿用 nvidia 官方 conda 频道——无国内镜像、极慢。
+
+关键点：`CUDA_HOME` 自包含、不依赖 PATH 注入——编译器全家桶（nvcc/ptxas/cudafe++/fatbinary/nvlink/bin2c/crt）**真实拷贝**进 `$CUDA_HOME/bin`，`nvvm` 建兄弟目录软链，并**自写 nvcc.profile**（TOP=$CUDA_HOME）。nvcc 按自身路径反推 profile/cicc（4.1#3），旧版「软链 nvcc + donor 目录塞 PATH」在缺 cicc 的机器上会报 `cicc: not found`。
 
 ```bash
 # 1) CUDA 轮子全家桶
@@ -85,21 +90,18 @@ pip install nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12 \
     nvidia-nccl-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 \
     nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 cuda-python==12.9
 
-# 2) 组装 CUDA_HOME（符号链接合并）
+# 2) 组装 CUDA_HOME（build_slime_env.sh 阶段 2 的可执行版，要点）：
 SITE=$ENV/lib/python3.12/site-packages
 CUDA_HOME=$ENV/cuda_home
-mkdir -p $CUDA_HOME/include $CUDA_HOME/lib $CUDA_HOME/bin
-for d in $SITE/nvidia/*/include; do ln -sf "$d"/* $CUDA_HOME/include/; done
-for d in $SITE/nvidia/*/lib;     do ln -sf "$d"/* $CUDA_HOME/lib/;     done
-ln -sf /usr/local/cuda/bin/nvcc $CUDA_HOME/bin/nvcc
-ln -sfn $CUDA_HOME/lib $CUDA_HOME/lib64
+#   合并 nvidia 轮子头/库（**排除 nvidia/cu13**：CUDA 13 残留头会盖掉 12.9 版，4.1#10）
+#   12.1 头补丁：thrust/cub/cuda-std/nv 从 donor 拷贝（system: /usr/local/cuda/include；
+#     conda: $ENV/targets/x86_64-linux/include）
+#   driver_types.h 保留 12.9 轮子版
+#   剔除 12.9 libcudadevrt.a/libcudart_static.a，donor 的 12.1 版放 lib/stubs/
+#   编译器全家桶拷贝进 bin/（含 crt/），nvvm 软链，自写 nvcc.profile（TOP=$CUDA_HOME）
+#   其余库建无版本号软链（libcudart.so -> libcudart.so.12 等）
 
-# 3) 兼容性链接（细节见 4.1）
-#    - 剔除 libcudadevrt.a / libcudart_static.a
-#    - thrust/cub/cuda-std 用系统 12.1 版本
-#    - nv/target 从 flashinfer 的 CCCL 拷贝
-#    - 库文件建无版本号软链（libcudart.so -> libcudart.so.12 等）
-#    - PATH 加上 /usr/local/cuda/nvvm/bin（cicc 所在地）
+# 3) 验证（阶段 2 内置）：sm_80/90 测试内核冒烟编译+链接必须通过
 ```
 
 ### 3.3 主体安装顺序（断点可续）
@@ -120,18 +122,23 @@ ln -sfn $CUDA_HOME/lib $CUDA_HOME/lib64
 14. 终检（3.5）
 
 ### 3.4 激活钩子（自动，务必保留）
-`$ENV/etc/conda/activate.d/env_vars.sh`：
+`$ENV/etc/conda/activate.d/env_vars.sh`（`:+` 空值保护：`set -u` 的 shell 里未设
+LD_LIBRARY_PATH 时激活不报 unbound）：
 ```bash
-export LD_LIBRARY_PATH="$CONDA_PREFIX/cuda_home/lib:$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="$CONDA_PREFIX/cuda_home/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 ### 3.5 终检清单
+按内存峰值拆成 4 个独立进程（同进程全导入在内存受限机器上会被 OOM kill；
+modelopt 与 torch 同进程实测 >2GB，单独跑、被 kill 只提示不中断）：
 ```python
+# 1/4  torch/numpy/scipy + 版本断言（~600MB 峰值）
 assert torch.__version__ == "2.11.0+cu129"; assert torch.version.cuda == "12.9"
-import sglang, sglang_router, transformer_engine, transformer_engine_torch
-import megatron.core, apex, torch_memory_saver, slime
-from transformer_engine.pytorch import fp8; import modelopt.torch.opt
+# 2/4  sglang/sglang_router/slime（~740MB）
 assert 'slime' in sglang_router.__version__
+# 3/4  transformer_engine/megatron.core/apex/torch_memory_saver（~790MB）
+from transformer_engine.pytorch import fp8
+# 4/4  modelopt.torch.opt（单独进程）
 assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 ```
 
@@ -143,14 +150,15 @@ assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 | # | 现象 | 根因 | 解法 | 分类 |
 |---|---|---|---|---|
 | 1 | `pip install nvidia-cuda-nvcc-cu12` 后无 nvcc | NVIDIA 的 nvcc 轮子历代不含 nvcc/cicc 本体（只有 ptxas+头+nvvm） | 编译器用系统 nvcc；头/库用 pip 轮子 | 版本依赖 |
-| 2 | nvcc 找不到头文件 | nvcc 按自身真实路径找 include | 合并 CUDA_HOME + 让 nvcc 真实路径旁有 include，或显式 `-I` | 普遍 |
-| 3 | `cicc: not found`（-c 模式） | cicc 在 nvvm/bin 且 nvcc 裸调走 PATH | nvvm/bin 加入 PATH | 普遍 |
-| 4 | `nvlink fatal: newer than toolkit (129 vs 121)` | 12.9 libcudadevrt 被 12.1 nvlink 拒收 | 合并 lib 里剔除 libcudadevrt.a/libcudart_static.a | 版本依赖 |
+| 2 | nvcc 找不到头文件 | nvcc 按自身路径找 include | CUDA_HOME 自包含：nvcc 真实路径旁有 profile/include，或显式 `-I` | 普遍 |
+| 3 | `cicc: not found` | nvcc 按自身路径反推 profile/cicc/crt（不走 PATH，且 12.x/13.x 版本间行为不一） | 编译器全家桶真实拷贝进 $CUDA_HOME/bin + nvvm 兄弟目录 + 自写 profile；**别**靠 PATH 塞 donor 目录 | 普遍 |
+| 4 | `nvlink fatal: newer than toolkit (129 vs 121)` | 12.9 libcudadevrt 被 12.1 nvlink 拒收 | 合并 lib 里剔除 12.9 静态库，donor 的 12.1 版放 lib/stubs/（profile 会 -L 到） | 版本依赖 |
 | 5 | `-lcudart` 链接失败 | pip 轮子只有带版本号 .so | lib 目录建无版本软链 | 普遍 |
 | 6 | `cuda_fp16.h: nv/target not found` | 12.9 头引用新文件，pip 轮子不带 | 从 flashinfer 包内 CCCL 拷 nv/ 目录 | 版本依赖 |
 | 7 | `thrust/complex.h not found` | torch 2.11 不再捆绑 thrust | 用系统 12.1 的 thrust/cub/cuda-std（**勿用** flashinfer CCCL，它要 CUDA 13 编译器） | 版本依赖 |
 | 8 | `cudaGraphDeviceNode_t undefined` | 混入 12.1 driver_types.h | 合并 include 用 12.9 版 driver_types.h | 版本依赖 |
 | 9 | `libstdc++: CXXABI_1.3.15 not found` | 系统 libstdc++ 过旧 | 激活钩子把 $CONDA_PREFIX/lib 放首位 | 普遍 |
+| 10 | 重跑阶段 2 后 12.9 头被覆盖 | sglang 拖入 nvidia-cuda-nvcc 13.x（`nvidia/cu13/`），glob 字母序靠后会盖掉 12.9 同款头（如 crt/） | 合并循环排除 `nvidia/cu13` | 版本依赖 |
 
 ### 4.2 构建链
 | # | 现象 | 根因 | 解法 | 分类 |
@@ -297,7 +305,8 @@ LLM 阶段走仓库 ChatCompletionsClient（任意 OpenAI 兼容端点；默认 
 ### 9.1 从零引导（训练机）
 
 ```bash
-# 前提：系统有 CUDA 12.1 开发工具（/usr/local/cuda 有 nvcc）、conda 可用、GitHub 可达
+# 前提：conda 可用、GitHub 可达。系统有完整 CUDA 12.x 工具链最好；没有（纯 driver
+# 等）也没关系——build_slime_env.sh 自动装 conda-forge 的 12.1 编译器族
 git clone git@github.com:<org>/search-harness.git && cd search-harness
 
 # 1) 仓库轻依赖（venv：数据准备/单测/管线）
@@ -321,8 +330,9 @@ python experiments/train.py --smoke --num-gpus 1 --experiment searchgym
 ### 9.2 持久盘资产（AutoDL 释放不丢）
 
 conda 环境、源码、模型、数据、轮子、pip 缓存、Meilisearch db。
-**系统盘资产**（释放即丢）：系统 CUDA 12.1（镜像自带）→ 重跑 `build_slime_env.sh`
-的 cuda_home 阶段即可；ray 会话自动重建。
+**系统盘资产**（释放即丢）：系统 CUDA 工具链（镜像自带）——丢了或换了版本也不影响：
+重跑 `build_slime_env.sh` 的 cuda_home 阶段即重新组装（编译器已真实拷贝进
+`$ENV/cuda_home`，不依赖系统目录）；ray 会话自动重建。
 
 ### 9.3 续跑复验
 
