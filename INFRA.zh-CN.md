@@ -84,11 +84,14 @@ conda activate $ENV
 关键点：`CUDA_HOME` 自包含、不依赖 PATH 注入——编译器全家桶（nvcc/ptxas/cudafe++/fatbinary/nvlink/bin2c/crt）**真实拷贝**进 `$CUDA_HOME/bin`，`nvvm` 建兄弟目录软链，并**自写 nvcc.profile**（TOP=$CUDA_HOME）。nvcc 按自身路径反推 profile/cicc（4.1#3），旧版「软链 nvcc + donor 目录塞 PATH」在缺 cicc 的机器上会报 `cicc: not found`。
 
 ```bash
-# 1) CUDA 轮子全家桶
+# 1) CUDA 轮子全家桶（头/库合并只在阶段 2 跑一次，所有带 include/lib 的
+#    cu12 轮子——含 nvtx/cufile/cusparselt/nvshmem——都必须在这里就位）
 pip install nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12 \
     nvidia-cuda-nvrtc-cu12 nvidia-cuda-cupti-cu12 nvidia-cudnn-cu12==9.16.0.29 \
     nvidia-nccl-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 \
-    nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 cuda-python==12.9
+    nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 \
+    nvidia-cufile-cu12 nvidia-cusparselt-cu12 nvidia-nvshmem-cu12 nvidia-nvtx-cu12 \
+    cuda-python==12.9
 
 # 2) 组装 CUDA_HOME（build_slime_env.sh 阶段 2 的可执行版，要点）：
 SITE=$ENV/lib/python3.12/site-packages
@@ -159,6 +162,7 @@ assert numpy.__version__ == "1.26.4"; assert scipy.__version__ == "1.17.1"
 | 8 | `cudaGraphDeviceNode_t undefined` | 混入 12.1 driver_types.h | 合并 include 用 12.9 版 driver_types.h | 版本依赖 |
 | 9 | `libstdc++: CXXABI_1.3.15 not found` | 系统 libstdc++ 过旧 | 激活钩子把 $CONDA_PREFIX/lib 放首位 | 普遍 |
 | 10 | 重跑阶段 2 后 12.9 头被覆盖 | sglang 拖入 nvidia-cuda-nvcc 13.x（`nvidia/cu13/`），glob 字母序靠后会盖掉 12.9 同款头（如 crt/） | 合并循环排除 `nvidia/cu13` | 版本依赖 |
+| 11 | `nvtx3/nvToolsExt.h: No such file` | 头/库合并只在阶段 2 跑一次，而 nvtx（及 cufile/cusparselt/nvshmem）原来只在阶段 5 装 | 所有带 include/lib 的 cu12 轮子提前到阶段 2 安装（阶段 5 --force-reinstall 幂等） | 版本依赖 |
 
 ### 4.2 构建链
 | # | 现象 | 根因 | 解法 | 分类 |

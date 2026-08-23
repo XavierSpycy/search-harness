@@ -110,11 +110,16 @@ step "2/14 CUDA 工具链组装"
 # 重跑护栏：marker 丢失、缺 nvcc/profile、或 nvcc 还是旧版软链布局（软链会
 # 让 cp 穿透写目标、且不自包含）都会触发重建
 if ! done_marker cuda_home || [[ ! -x "$CUDA_HOME/bin/nvcc" || ! -f "$CUDA_HOME/bin/nvcc.profile" || -L "$CUDA_HOME/bin/nvcc" ]]; then
+  # 头/库合并只在阶段 2 跑一次：所有带 include/lib 的 cu12 轮子都要在这里
+  # 就位（nvtx/cufile/cusparselt/nvshmem 原来只在阶段 5 装，导致合并缺席
+  # nvtx3/nvToolsExt.h 等头文件——阶段 5 的 --force-reinstall 幂等无冲突）
   pip install \
     nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12 \
     nvidia-cuda-nvrtc-cu12 nvidia-cuda-cupti-cu12 nvidia-cudnn-cu12==9.16.0.29 \
     nvidia-nccl-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 \
-    nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 cuda-python==12.9
+    nvidia-cusolver-cu12 nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 \
+    nvidia-cufile-cu12 nvidia-cusparselt-cu12 nvidia-nvshmem-cu12 nvidia-nvtx-cu12 \
+    cuda-python==12.9
 
   # donor 探测：完整系统 CUDA 12.x 优先；否则 conda-forge 装 12.1 编译器族。
   # 「完整」= nvcc + nvvm/bin/cicc + 四个 12.1 头目录齐全（缺任一项——包括
