@@ -427,12 +427,14 @@ def main():
         f"--working-dir {shlex.quote(str(paths['slime']))} "
         f"-- {train_cmd}"
     )
-    full_cmd = (
-        f"{activate} && "
-        + ("" if args.no_restart_ray else "ray stop --force >/dev/null 2>&1; ")
-        + f"ray start --head --node-ip-address 127.0.0.1 --num-gpus {args.num_gpus} --disable-usage-stats "
-        + f"&& {job_submit}"
+    # --no-restart-ray：跳过 stop **和** start（复用已运行的 head，直接 submit；
+    # 旧实现只跳 stop、start 仍无条件执行，与 help 语义不符且会二次拉起失败）
+    ray_start = (
+        "ray stop --force >/dev/null 2>&1; "
+        f"ray start --head --node-ip-address 127.0.0.1 --num-gpus {args.num_gpus} "
+        "--disable-usage-stats && "
     )
+    full_cmd = f"{activate} && " + ("" if args.no_restart_ray else ray_start) + job_submit
 
     print(f"[train] mode={'smoke' if args.smoke else 'full'}, "
           f"rollout_batch={rollout_batch}×n={n_samples}, global={rollout_batch * n_samples}, "

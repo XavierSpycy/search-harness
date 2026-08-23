@@ -86,7 +86,7 @@ stage_models() {
     if [[ ! -f "$local_dir/model.safetensors.index.json" ]] && \
        [[ ! -f "$local_dir/model-00001-of-00002.safetensors" ]] && \
        [[ ! -f "$local_dir/model.safetensors" ]]; then
-      hf download "$m" --local-dir "$local_dir"
+      "$ENV/bin/hf" download "$m" --local-dir "$local_dir"
     fi
     # 校验权重真的落盘（下载管道会吞退出码，INFRA 4.3#6）
     ls "$local_dir"/*.safetensors >/dev/null || {
@@ -116,7 +116,8 @@ stage_data() {
   stage_venv
   DS="$BASE_DIR/SearchGym-test-data"
   if [[ ! -d "$DS/mini_wiki_train" ]]; then
-    hf download hkuzxc/SearchGym-test-data --repo-type dataset --local-dir "$DS"
+    # 显式走 venv 的 hf CLI（stage_venv 已装好；不激活环境也能跑，避免 PATH 依赖）
+    "$VENV/bin/hf" download hkuzxc/SearchGym-test-data --repo-type dataset --local-dir "$DS"
   fi
   for stage in 1 2; do
     out="$DATA_DIR/searchgym/stage${stage}/train.parquet"
@@ -131,12 +132,17 @@ stage_data() {
 # ---------------------------------------------------------------------------
 # meili：二进制 + 语料 + 建索引
 # ---------------------------------------------------------------------------
-stage_meili() {
-  step "meili"
+# Meilisearch 二进制（stage_meili 与 meili-start 共用；幂等，tmp+mv 防半截文件）
+ensure_meili_bin() {
   if [[ ! -x "$MEILI_BIN" ]]; then
     curl -fL "https://github.com/meilisearch/meilisearch/releases/download/v1.53.1/meilisearch-linux-amd64" \
-      -o "$MEILI_BIN" && chmod +x "$MEILI_BIN"
+      -o "$MEILI_BIN.tmp" && mv "$MEILI_BIN.tmp" "$MEILI_BIN" && chmod +x "$MEILI_BIN"
   fi
+}
+
+stage_meili() {
+  step "meili"
+  ensure_meili_bin
 
   if [[ ! -f "$CORPUS_FILE" ]]; then
     cat >&2 <<'EOF'
@@ -175,6 +181,7 @@ EOF
 }
 
 stage_meili_start() {
+  ensure_meili_bin   # 纯 driver 新机器直接 meili-start 也能先拉二进制
   exec "$MEILI_BIN" --db-path "$MEILI_DB" --master-key "$MEILI_MASTER_KEY" --http-addr 127.0.0.1:7700
 }
 
