@@ -10,7 +10,7 @@
 #   bash infra/bootstrap_data.sh meili-start # 前台启动 Meilisearch（训练时保持运行）
 #
 # 可覆盖变量：
-#   BASE_DIR    工作根目录（默认 $HOME/autodl-fs；需与 build_slime_env.sh 一致）
+#   BASE_DIR    工作根目录（必填；需与 build_slime_env.sh 一致）
 #   ENV         slime conda 环境前缀（默认 $BASE_DIR/conda-envs/slime）
 #   VENV        仓库 venv 路径（默认 <本仓库>/.venv）
 #   HF_ENDPOINT HuggingFace 端点（默认探测：官方 huggingface.co 优先，8s 不可达
@@ -33,7 +33,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
-BASE_DIR=${BASE_DIR:-"$HOME/autodl-fs"}
+: "${BASE_DIR:?必须设置 BASE_DIR（工作根目录，需与 build_slime_env.sh 一致）}"
 ENV=${ENV:-"$BASE_DIR/conda-envs/slime"}
 VENV=${VENV:-"$REPO_ROOT/.venv"}
 # HF 端点探测：官方 huggingface.co 优先（正版，非镜像），短超时不可达退回

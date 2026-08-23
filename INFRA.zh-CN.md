@@ -264,13 +264,15 @@ python -m experiments.searchgym_pipeline.pipeline --scale tiny \
 
 ```bash
 # key 配在 .env（SERPER_API_KEY），scripts/env.py to-example 生成 .env.example
-python experiments/train.py --smoke --experiment search-r1     # 冒烟
+# 必填参数：--base / --model / --num-gpus / --conda-init（示范一次，下文示例省略）
+python experiments/train.py --smoke --base $BASE --model $BASE/models/Qwen2.5-3B \
+    --num-gpus 2 --conda-init $CONDA_INIT --experiment search-r1    # 冒烟
 python experiments/train.py --smoke --experiment searchgym
-python experiments/train.py                                   # 正式
+python experiments/train.py                                        # 正式
 python experiments/train.py --dry-run
 ```
 
-卡数自适应：`--num-gpus N`（TP=N、actor/rollout 各 N、colocate；sglang 显存占比单卡 0.25/多卡 0.7，`--sglang-mem-fraction-static` 覆盖）。实验预设：`search-r1`（lr 1e-6/kl 0.001/eps 0.2）与 `searchgym`（lr 5e-6/kl 0/eps 0.4，对齐论文）。
+卡数由 `--num-gpus N` 显式指定（TP=N、actor/rollout 各 N、colocate；sglang 显存占比单卡 0.25/多卡 0.7，`--sglang-mem-fraction-static` 覆盖）。实验预设：`search-r1`（lr 1e-6/kl 0.001/eps 0.2）与 `searchgym`（lr 5e-6/kl 0/eps 0.4，对齐论文）。
 
 ---
 
@@ -330,10 +332,11 @@ bash infra/bootstrap_data.sh          # models / data / meili 依次执行
 
 # 4) 保持 Meilisearch 运行 + 冒烟
 bash infra/bootstrap_data.sh meili-start      # 单独终端
-python experiments/train.py --smoke --num-gpus 1 --experiment searchgym
+python experiments/train.py --smoke --base $BASE_DIR --model $BASE_DIR/models/Qwen2.5-3B \
+    --num-gpus 1 --conda-init $CONDA_INIT --experiment searchgym
 ```
 
-### 9.2 持久盘资产（AutoDL 释放不丢）
+### 9.2 持久盘与系统盘资产
 
 conda 环境、源码、模型、数据、轮子、pip 缓存、Meilisearch db。
 **系统盘资产**（释放即丢）：系统 CUDA 工具链（镜像自带）——丢了或换了版本也不影响：
@@ -345,7 +348,9 @@ conda 环境、源码、模型、数据、轮子、pip 缓存、Meilisearch db�
 ```bash
 conda activate $ENV
 curl -s http://127.0.0.1:7700/health          # Meilisearch 在不在（不在则 meili-start）
-python experiments/train.py --smoke           # 复验
+# 复验（必填参数同 9.1）
+python experiments/train.py --smoke --base $BASE_DIR --model $BASE_DIR/models/Qwen2.5-3B \
+    --num-gpus 1 --conda-init $CONDA_INIT
 ```
 
 ---
@@ -378,6 +383,7 @@ python experiments/train.py --smoke           # 复验
 ### 11.2 启动
 
 ```bash
+# 必填参数同 §7（--base / --model / --num-gpus / --conda-init），此处省略
 # v1（教师模型下载坑见 4.3：HF xet 401 → HF_HUB_DISABLE_XET=1）
 python experiments/train.py --smoke --num-gpus 1 --experiment opsd-v1 \
     --opd-teacher-model $BASE/models/Qwen2.5-3B-Instruct

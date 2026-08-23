@@ -8,7 +8,7 @@ parquet can be consumed by slime with ``--input-key prompt
 
 Example:
     python experiments/prepare_data.py \
-        --local-dir /root/autodl-fs/data/nq_hotpotqa_train \
+        --local-dir /path/to/data/nq_hotpotqa_train \
         --data-sources nq,hotpotqa \
         --max-samples 200
 """

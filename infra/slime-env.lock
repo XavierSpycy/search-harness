@@ -8,7 +8,6 @@
 #   - 本文件不可直接 pip install -r（安装顺序/编译型包见构建脚本）；
 #   - 少量 cu13 元数据包（nvidia-cuda-nvcc 等）与 cu12 共存是已知无害状态
 #     （编译器本体用系统 12.1，见 INFRA.zh-CN.md 4.1）。
--e /autodl-fs/data/Megatron-LM
 -e git+https://github.com/THUDM/slime.git@2fa9a442f2f4d4e6ec4041fe110e0319af56ba4d#egg=slime
 -e git+https://github.com/sgl-project/sglang.git@0b3bb0cbe31873994c9f989fddfe2f87ca839fdd#egg=sglang&subdirectory=python
 Jinja2==3.1.6

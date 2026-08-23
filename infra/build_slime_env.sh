@@ -7,14 +7,14 @@
 # 修好问题后再次执行本脚本即可从断点继续）。
 #
 # 用法：
-#   bash infra/build_slime_env.sh                 # 默认配置（A800，$HOME/autodl-fs）
+#   BASE_DIR=/path/to/base bash infra/build_slime_env.sh   # A800 等 sm_80 机器
 #   BASE_DIR=/data  ENV=/data/envs/slime CUDA_ARCHS=9.0 \
 #     bash infra/build_slime_env.sh               # H100 等 sm_90 机器
 #
 # 可覆盖变量（均可用环境变量传入）：
 #   BASE_DIR        工作根目录（slime/Megatron-LM/sglang/apex 源码 + conda 环境都放这里）
 #   ENV             conda 环境前缀路径（默认 $BASE_DIR/conda-envs/slime）
-#   CONDA_INIT      conda.sh 位置（默认 /root/miniconda3/etc/profile.d/conda.sh）
+#   CONDA_INIT      conda.sh 位置（必填）
 #   CUDA_ARCHS      GPU 架构：A100/A800=8.0，H100/H800=9.0（默认 8.0）
 #   PIP_INDEX_URL   pip 主索引（默认官方 PyPI；有稳定镜像可覆盖）
 #   NO_PROXY_BYPASS 置 1 时对 pytorch/sglang 域名直连（默认 0，代理慢的云机器开）
@@ -30,9 +30,9 @@ set -euo pipefail
 # 配置
 # ---------------------------------------------------------------------------
 
-BASE_DIR=${BASE_DIR:-"$HOME/autodl-fs"}
+: "${BASE_DIR:?必须设置 BASE_DIR（工作根目录，slime/Megatron-LM/conda 环境都放这里）}"
+: "${CONDA_INIT:?必须设置 CONDA_INIT（conda.sh 的路径）}"
 ENV=${ENV:-"$BASE_DIR/conda-envs/slime"}
-CONDA_INIT=${CONDA_INIT:-"/root/miniconda3/etc/profile.d/conda.sh"}
 CUDA_ARCHS=${CUDA_ARCHS:-"8.0"}
 PIP_INDEX_URL=${PIP_INDEX_URL:-"https://pypi.org/simple"}
 export BASE_DIR ENV CUDA_ARCHS PIP_INDEX_URL

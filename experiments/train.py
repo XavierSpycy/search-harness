@@ -1,25 +1,26 @@
-"""Launch slime Search-R1 training (Qwen2.5-3B on 2×A800) from this repo.
+"""Launch slime Search-R1 training from this repo.
 
 The launcher activates the slime conda env, restarts a local Ray head,
 and submits slime's ``train.py`` with this repo's custom generate/reward
 functions (``experiments/slime_generate.py``).
 
-Smoke run (2 GRPO iterations, <30 min once the env is built):
+Machine/model paths are always explicit. Smoke run (2 GRPO iterations,
+<30 min once the env is built):
 
-    SERPER_API_KEY=xxx python experiments/train.py --smoke
+    python experiments/train.py --smoke --base /path/to/base --num-gpus 2 \
+        --model /path/to/base/models/Qwen2.5-3B \
+        --conda-init /path/to/conda.sh
 
-Full run (3000 rollouts, saves checkpoints):
+Full run (3000 rollouts, saves checkpoints): same flags without --smoke.
 
-    SERPER_API_KEY=xxx python experiments/train.py
-
-OPSD presets (SearchGym data + local Meilisearch; see experiments/opsd.py):
+OPSD presets (SearchGym data + local Meilisearch; see experiments/opsd.py),
+required flags as above plus:
 
     # v1: sampled-token reverse KL + clipped, self-teacher server
-    python experiments/train.py --smoke --num-gpus 1 --experiment opsd-v1 \
-        --opd-teacher-model $BASE/models/Qwen2.5-3B-Instruct
+    --experiment opsd-v1 --opd-teacher-model $BASE/models/Qwen2.5-3B-Instruct
 
     # v2: full-vocabulary generalized JSD via slime custom loss
-    python experiments/train.py --smoke --num-gpus 1 --experiment opsd-v2
+    --experiment opsd-v2
 """
 
 import argparse
@@ -34,13 +35,6 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-DEFAULTS = {
-    "base": "/root/autodl-fs",
-    "micromamba_env": "slime",
-    "model_script": "scripts/models/qwen2.5-3B.sh",
-    "num_gpus": 2,
-}
 
 SMOKE = {
     "rollout_batch_size": 4,
@@ -299,13 +293,18 @@ def main():
     parser.add_argument("--rollout-batch-size", type=int, default=None)
     parser.add_argument("--n-samples-per-prompt", type=int, default=None)
     parser.add_argument("--save-interval", type=int, default=None, help="0/None disables checkpoints")
-    parser.add_argument("--num-gpus", type=int, default=DEFAULTS["num_gpus"])
-    parser.add_argument("--base", default=DEFAULTS["base"], help="persistent dir holding slime/, models/, data/")
+    parser.add_argument("--num-gpus", type=int, required=True)
+    parser.add_argument("--base", required=True, help="persistent dir holding slime/, models/, data/")
+    parser.add_argument("--model", required=True, help="HF checkpoint path（如 $BASE/models/Qwen2.5-3B）")
+    parser.add_argument("--ref-load", default=None,
+                        help="Megatron 转换后的 ref checkpoint（默认 <model>_torch_dist）")
+    parser.add_argument("--model-script", default=None,
+                        help="slime 模型脚本（默认 scripts/models/<模型名>.sh）")
     parser.add_argument("--env-kind", choices=["conda", "micromamba"], default="conda",
                         help="how the slime env is activated (conda by default)")
-    parser.add_argument("--conda-init", default="/root/miniconda3/etc/profile.d/conda.sh")
-    parser.add_argument("--env-name", default=DEFAULTS["micromamba_env"],
-                        help="conda env path/name or micromamba env name (default: /root/autodl-fs/conda-envs/slime)")
+    parser.add_argument("--conda-init", required=True)
+    parser.add_argument("--env-name", default=None,
+                        help="conda env path/name（默认 base/conda-envs/slime；micromamba 必填）")
     parser.add_argument("--micromamba-bin", default=None)
     parser.add_argument("--serper-api-key", default=None, help="or SERPER_API_KEY env var")
     parser.add_argument("--sglang-attention-backend", default=None, help="e.g. triton if flashinfer fails on sm_80")
@@ -341,13 +340,15 @@ def main():
 
     base = Path(args.base)
     exp = EXPERIMENTS[args.experiment]
+    model = Path(args.model)
+    model_name = model.name
     paths = {
         "slime": base / "slime",
         "conda_env": base / "conda-envs" / "slime",
         "megatron": base / "Megatron-LM",
-        "model": base / "models" / "Qwen2.5-3B",
-        "ref_load": base / "models" / "Qwen2.5-3B_torch_dist",
-        "save": base / "ckpts" / f"{args.experiment}-qwen2.5-3b",
+        "model": model,
+        "ref_load": Path(args.ref_load) if args.ref_load else model.parent / f"{model_name}_torch_dist",
+        "save": base / "ckpts" / f"{args.experiment}-{model_name}",
         "data": Path(args.data) if args.data else base / exp["data_suffix"],
     }
     required = {k: v for k, v in paths.items() if k != "save"}
@@ -378,7 +379,12 @@ def main():
     if not serper_key and args.experiment == "search-r1":
         raise SystemExit("search-r1 需要 serper.dev API key：写入 .env 的 SERPER_API_KEY，或传 --serper-api-key（https://serper.dev 申请）")
 
-    model_args = parse_model_args(paths["slime"] / DEFAULTS["model_script"])
+    model_script = (
+        Path(args.model_script)
+        if args.model_script
+        else paths["slime"] / "scripts" / "models" / f"{model_name}.sh"
+    )
+    model_args = parse_model_args(model_script)
     train_args = build_train_args(args, paths, model_args)
     opd_type = exp.get("opd_type")
 
@@ -392,9 +398,11 @@ def main():
                   "默认教师显存占比 0.12、学生 sglang 0.25")
 
     if args.env_kind == "conda":
-        env_name = args.env_name if args.env_name != DEFAULTS["micromamba_env"] else str(base / "conda-envs" / "slime")
+        env_name = args.env_name or str(base / "conda-envs" / "slime")
         activate = f"source {shlex.quote(args.conda_init)} && conda activate {shlex.quote(env_name)}"
     else:
+        if not args.env_name:
+            raise SystemExit("--env-kind micromamba 需要 --env-name")
         micromamba = args.micromamba_bin or str(base / "micromamba" / "bin" / "micromamba")
         activate = f'eval "$({shlex.quote(micromamba)} shell hook -s bash)" && micromamba activate {args.env_name}'
 
