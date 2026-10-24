@@ -12,7 +12,7 @@ from search_harness.graph import (
     trajectory_from_dict,
     trajectory_to_dict,
 )
-from search_harness.graph.trace_io import SCHEMA_VERSION, log_trajectory
+from search_harness.graph.trace_io import SCHEMA_VERSION, log_trajectory, log_trajectory_safely
 from search_harness.llm.schemas import Message
 from search_harness.nodes import BaseNode
 
@@ -251,6 +251,27 @@ def test_log_trajectory_emits_pure_json_line():
     restored = trajectory_from_dict(data)
     assert restored.final_payload["count"] == 3
     assert [s.payload["count"] for s in restored.steps] == [1, 2, 3]
+
+
+def test_log_trajectory_safely_never_raises():
+    # 载荷含不可序列化对象：裸发射会炸，安全发射只返回 False
+    trajectory = asyncio.run(Runner(make_loop_graph()).run({"count": 0}))
+    trajectory.final_payload["weird"] = object()
+    try:
+        log_trajectory(trajectory)
+        raise AssertionError("should have raised")
+    except TypeError:
+        pass
+
+    with capture_trace_logger():
+        assert log_trajectory_safely(trajectory) is False
+
+    # 正常轨迹：安全发射等价裸发射，返回 True 且输出一行
+    good = asyncio.run(Runner(make_loop_graph()).run({"count": 0}))
+    with capture_trace_logger() as stream:
+        assert log_trajectory_safely(good) is True
+    data = json.loads(stream.getvalue().strip())
+    assert data["event"] == "trace"
 
 
 def test_read_trajectories_tolerant_mode(tmp_path):

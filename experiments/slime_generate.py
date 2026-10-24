@@ -20,6 +20,7 @@ on PYTHONPATH (train.py sets these up in the ray runtime env).
 """
 
 import asyncio
+import logging
 import os
 import re
 
@@ -30,7 +31,20 @@ from slime.utils.http_utils import post
 from slime.utils.types import Sample
 
 from experiments.rewards import compute_score_em
-from search_harness.graph import TurnRecorder, configure_trace_logging, log_trajectory
+from search_harness.graph import (
+    TurnRecorder,
+    configure_trace_logging,
+    log_trajectory_safely,
+)
+
+# 训练 trace 是旁路产物：所有胶水调用带防护，发射失败只告警，
+# 绝不拖垮训练 rollout（LLM 算力远比一条 trace 贵）
+try:
+    configure_trace_logging()
+except Exception:
+    logging.getLogger(__name__).warning(
+        "trace logger 配置失败（不影响训练）", exc_info=True
+    )
 
 SEARCH_R1_CONFIGS = {
     # ============== General ==============
@@ -160,8 +174,8 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
     state = GenerateState(args)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
-    # 训练 trace：每个策略回合记录进 harness 标准轨迹（含 call_range 归因）
-    configure_trace_logging()
+    # 训练 trace：每个策略回合记录进 harness 标准轨迹（含 call_range 归因）；
+    # logger 配置已在模块级完成（带防护）
     recorder = TurnRecorder()
     done = False
     truncated = False
@@ -198,13 +212,20 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
         output = await post(url, payload)
 
         # 回合记录：prompt 为该回合发送的完整请求文本（含累积响应与观察），
-        # 折叠时 prompt 侧 token 与推理端严格对齐
-        recorder.record_turn({"prompt": payload["text"], "turn": _turn_idx}, output)
+        # 折叠时 prompt 侧 token 与推理端严格对齐；带防护，失败不影响训练
+        try:
+            recorder.record_turn({"prompt": payload["text"], "turn": _turn_idx}, output)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "回合 trace 记录失败（不影响训练）", exc_info=True
+            )
 
         # abort
         if output["meta_info"]["finish_reason"]["type"] == "abort":
             sample.status = Sample.Status.ABORTED
-            log_trajectory(recorder.finish({"turn": _turn_idx}, terminated=False))
+            log_trajectory_safely(
+                recorder.finish({"turn": _turn_idx}, terminated=False)
+            )
             return sample
 
         cur_response = output["text"]
@@ -275,9 +296,10 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
             sample.status = Sample.Status.COMPLETED
 
     # 训练 trace 发射：纯 JSON 行经 search_harness.trace logger 随 ray
-    # 日志落盘，可用 read_trajectories(strict=False) 离线解析
+    # 日志落盘，可用 read_trajectories(strict=False) 离线解析；
+    # 带防护：发射失败只告警，绝不影响训练
     truncated = truncated or not done
-    log_trajectory(
+    log_trajectory_safely(
         recorder.finish(
             {"turns": _turn_idx + 1, "answer": response},
             terminated=done,

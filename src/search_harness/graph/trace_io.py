@@ -230,6 +230,22 @@ def log_trajectory(trajectory: Trajectory) -> None:
     trace_logger.info(json.dumps(trajectory_to_dict(trajectory), ensure_ascii=False))
 
 
+def log_trajectory_safely(trajectory: Trajectory) -> bool:
+    """带防护的 trace 发射：失败只告警、返回 False，绝不上抛。
+
+    旁路产物的原则：trace 发射失败不能拖垮主路径（服务响应/训练
+    rollout）。系统性失败通过重复告警在日志中显形。
+    """
+    try:
+        log_trajectory(trajectory)
+        return True
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "trace 发射失败（不影响主流程）", exc_info=True
+        )
+        return False
+
+
 def _extract_json_span(line: str) -> Any:
     """tolerant 模式辅助：从带前缀的日志行中提取 JSON 片段。"""
     start, end = line.find("{"), line.rfind("}")

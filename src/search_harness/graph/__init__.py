@@ -9,6 +9,7 @@ from .trace_io import (
     TraceSchemaError,
     configure_trace_logging,
     log_trajectory,
+    log_trajectory_safely,
     read_trajectories,
     trajectory_from_dict,
     trajectory_to_dict,
