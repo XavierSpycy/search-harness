@@ -2,3 +2,14 @@ from .graph import Graph
 from .runner import Runner, StepResult
 from .trace import Tracer, StepRecord, Trajectory
 from .rollout import rollout
+from .trace_io import (
+    JsonlTraceWriter,
+    TraceSchemaError,
+    configure_trace_logging,
+    log_trajectory,
+    read_trajectories,
+    trajectory_from_dict,
+    trajectory_to_dict,
+)
+from .replay import replay_fork
+from .shadow import ShadowConfig, emit_trace
