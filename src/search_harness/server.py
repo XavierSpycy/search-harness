@@ -11,7 +11,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from search_harness.config import set_env_path
-from search_harness.graph import Runner, ShadowConfig, configure_trace_logging, log_trajectory
+from search_harness.graph import (
+    Runner,
+    ShadowConfig,
+    configure_trace_logging,
+    graph_identity,
+    log_trajectory,
+)
 from search_harness.pipelines import (
     build_agentic_search_graph,
     default_client,
@@ -90,6 +96,10 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
                     return
                 if trace_id:
                     trajectory.meta["trace_id"] = trace_id
+                    # 图定义标识：复现与 shadow 对比的必需上下文
+                    trajectory.meta.setdefault(
+                        "graph_hash", graph_identity(graph)["graph_hash"]
+                    )
                     try:
                         # 序列化（可能数 MB）在子线程执行，不阻塞事件循环；
                         # 发射失败只告警，绝不影响响应

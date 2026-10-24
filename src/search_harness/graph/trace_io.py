@@ -16,6 +16,21 @@ payload 中可能包含 dataclass 对象（SearchResult / PageContent /
 Message / ToolCall），序列化时打 `_type` 标签，反序列化按注册表还原；
 未注册的标签保留原 dict（不丢数据、不崩溃），因为 replay 时节点代码
 需要真正的对象。
+
+格式迁移政策（schema evolution）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- **v1 内只做加字段（additive）**：新字段读侧一律走 .get + 缺省值，
+  旧行天然兼容；旧读者忽略未知字段，新读者读旧行用缺省。
+- **破坏性变更（删字段/改语义）必须升 schema_version**：旧读者遇到
+  新行抛 TraceSchemaError（tolerant 模式同样抛出，绝不静默跳过）；
+  这是唯一的版本检测机制，不允许"尽力解析"。
+- **v2 读者保持对 v1 行的读取能力**（from_dict 按版本分支 + 缺省），
+  迁移可灰度：先升级读者，再升级写者。
+- **reward 不落 trace**：打分默认重算，轨迹保持纯数据可重放；昂贵
+  打分器（PRM/LLM-judge）用 ``rl.RewardCache`` 侧缓存（按 trace_id +
+  打分器名键控的独立 side file），不进 trace schema。
+- **行契约**：trace 行永远是单行纯 JSON、必含 event=="trace"；任何
+  字段的添加都不得破坏这一识别方式。
 """
 import asyncio
 import json

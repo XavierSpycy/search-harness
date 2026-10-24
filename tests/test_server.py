@@ -123,6 +123,13 @@ def test_shadow_trace_logged_when_sampled(tmp_path, monkeypatch):
     restored = list(read_trajectories(str(service_log), strict=False))
     assert len(restored) == 1
     assert restored[0].meta["trace_id"] == done["trace_id"]
+    # 图定义标识必须等于服务图的结构哈希（结构只依赖节点名/边/谓词）
+    from search_harness.graph import graph_identity
+    from search_harness.pipelines import build_agentic_search_graph
+
+    assert restored[0].meta["graph_hash"] == graph_identity(
+        build_agentic_search_graph(None, None, None)
+    )["graph_hash"]
     assert restored[0].final_payload["answer"] == "流式答案"
     assert [s.node for s in restored[0].steps] == ["intent", "answer"]
     # 采样请求开了快照：步骤 payload 非空

@@ -32,6 +32,17 @@ class Graph:
     def get_node(self, name: str) -> BaseNode:
         return self._nodes[name]
 
+    def node_names(self) -> list:
+        return list(self._nodes.keys())
+
+    def edge_entries(self) -> list:
+        """按 [src, dst] 次序返回 [(src, priority, when, dst), ...]。"""
+        return [
+            (src, priority, when, dst)
+            for src, entries in self._edges.items()
+            for priority, when, dst in entries
+        ]
+
     def route(self, name: str, payload: Dict[str, Any]) -> Optional[str]:
         for _, when, dst in self._edges.get(name, []):
             if when is None or when(payload):

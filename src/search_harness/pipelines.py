@@ -5,7 +5,7 @@ from search_harness.llm import ChatCompletionsClient
 from search_harness.engines.search import SearchapiSearchEngine
 from search_harness.engines.crawl import JinaReaderEngine
 from search_harness.nodes import IntentNode, SearchNode, ReflectNode, FetchNode, AnswerNode
-from search_harness.graph import Graph
+from search_harness.graph import Expr, Graph
 
 
 BENCHMARK_PROMPTS = {
@@ -45,18 +45,20 @@ def build_agentic_search_graph(
     graph.add_node("answer", AnswerNode(client, system_prompt=prompts.get("answer"), on_chunk=on_chunk))
 
     graph.set_entry("intent")
-    graph.add_edge("intent", "search", when=lambda p: p["need_search"], priority=1)
+    # 谓词一律用 Expr（可序列化进 Graph DSL）：运行时语义与 lambda 一致，
+    # 且 trace 可记录完整图定义
+    graph.add_edge("intent", "search", when=Expr.cmp("need_search", "truthy"), priority=1)
     graph.add_edge("intent", "answer")
     graph.add_edge("search", "reflect")
     graph.add_edge("fetch", "reflect")
     graph.add_edge(
         "reflect",
         "answer",
-        when=lambda p: p.get("search_failed_count", 0) >= max_search_retries,
+        when=Expr.cmp("search_failed_count", "ge", max_search_retries),
         priority=2,
     )
-    graph.add_edge("reflect", "search", when=lambda p: p["action"] == "search", priority=1)
-    graph.add_edge("reflect", "fetch", when=lambda p: p["action"] == "fetch", priority=1)
+    graph.add_edge("reflect", "search", when=Expr.cmp("action", "eq", "search"), priority=1)
+    graph.add_edge("reflect", "fetch", when=Expr.cmp("action", "eq", "fetch"), priority=1)
     graph.add_edge("reflect", "answer")
     return graph
 

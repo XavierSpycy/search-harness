@@ -1,6 +1,8 @@
 from .graph import Graph
+from .dsl import Expr, graph_from_dict, graph_identity, graph_to_dict
 from .runner import Runner, StepResult
 from .trace import Tracer, StepRecord, Trajectory
+from .forks import ForkNode, build_fork_tree, leaves, size, walk
 from .rollout import rollout
 from .trace_io import (
     JsonlTraceWriter,
