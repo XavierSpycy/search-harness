@@ -1,11 +1,15 @@
 import json
+import sys
 
 import httpx
 from fastapi.testclient import TestClient
 
+from search_harness.graph import read_trajectories
 from search_harness.llm import ChatCompletionsClient
 
 from search_harness.server import create_app
+
+from helpers import capture_trace_logger, parse_sse
 
 
 def scripted_transport():
@@ -62,6 +66,17 @@ def test_health():
         assert response.json() == {"status": "ok"}
 
 
+def test_injected_search_engine_used():
+    # 回归：路由函数曾遮蔽 create_app 的 search 参数，注入的引擎从未生效
+    class FakeEngine:
+        pass
+
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+    fake = FakeEngine()
+    with TestClient(create_app(client=client, search=fake, crawl=None)) as c:
+        assert c.app.state.search is fake
+
+
 def test_search_sse_stream():
     client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
     with TestClient(create_app(client=client, search=None, crawl=None)) as c:
@@ -69,14 +84,105 @@ def test_search_sse_stream():
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
 
-        events = [
-            json.loads(line[len("data: "):])
-            for line in response.text.strip().split("\n\n")
-            if line.startswith("data: ")
-        ]
+        events = parse_sse(response.text)
         assert [e["type"] for e in events] == ["chunk", "chunk", "done"]
         assert "".join(e["content"] for e in events if e["type"] == "chunk") == "流式答案"
         done = events[-1]
         assert done["answer"] == "流式答案"
         assert done["steps"] == ["intent", "answer"]
         assert done["terminated"] is True
+
+
+def test_shadow_trace_logged_when_sampled(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "1")
+
+    with capture_trace_logger() as stream:
+        client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+        with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+            response = c.post("/search", json={"query": "你好"})
+            assert response.status_code == 200
+            done = parse_sse(response.text)[-1]
+            assert done.get("trace_id")
+
+    # 生产配置路径（lifespan 的 configure_trace_logging）确实执行过：
+    # capture 恢复后，trace logger 应有标记 handler 且不传播
+    from search_harness.graph.trace_io import trace_logger
+
+    assert trace_logger.propagate is False
+    assert any(
+        getattr(h, "_trace_json_stdout_handler", False) and h.stream is sys.stdout
+        for h in trace_logger.handlers
+    )
+
+    # 模拟"服务日志重定向后离线解析"：trace 行混在其他日志里，tolerant 读取
+    service_log = tmp_path / "service.log"
+    service_log.write_text(
+        "INFO:uvicorn.access: GET /health 200\n" + stream.getvalue(),
+        encoding="utf-8",
+    )
+    restored = list(read_trajectories(str(service_log), strict=False))
+    assert len(restored) == 1
+    assert restored[0].meta["trace_id"] == done["trace_id"]
+    assert restored[0].final_payload["answer"] == "流式答案"
+    assert [s.node for s in restored[0].steps] == ["intent", "answer"]
+    # 采样请求开了快照：步骤 payload 非空
+    assert all(s.payload for s in restored[0].steps)
+
+
+def test_shadow_unsampled_no_trace(monkeypatch):
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "0")
+
+    with capture_trace_logger() as stream:
+        client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+        with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+            response = c.post("/search", json={"query": "你好"})
+            assert response.status_code == 200
+            done = parse_sse(response.text)[-1]
+            assert done.get("trace_id") is None
+            # 未采样请求不开快照，答案仍正常
+            assert done["answer"] == "流式答案"
+
+    assert stream.getvalue() == ""
+
+
+def test_capture_snapshots_wiring(monkeypatch):
+    # 用 spy 验证 Runner 的 capture_snapshots 接线：
+    # 采样 → True，未采样 → False（未采样请求不付快照成本）
+    import search_harness.server as server_module
+
+    calls = {}
+    real_runner = server_module.Runner
+
+    def spy_runner(*args, **kwargs):
+        calls["capture_snapshots"] = kwargs.get("capture_snapshots")
+        return real_runner(*args, **kwargs)
+
+    monkeypatch.setattr(server_module, "Runner", spy_runner)
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "1")
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        c.post("/search", json={"query": "你好"})
+    assert calls["capture_snapshots"] is True
+
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "0")
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        c.post("/search", json={"query": "你好"})
+    assert calls["capture_snapshots"] is False
+
+
+def test_runner_failure_yields_error_event():
+    def failing_handler(request):
+        return httpx.Response(500, json={"error": "boom"})
+
+    client = ChatCompletionsClient(
+        api_key="test", base_url="http://test", transport=httpx.MockTransport(failing_handler)
+    )
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        response = c.post("/search", json={"query": "你好"})
+        assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    # 执行失败以终止性 error 事件收尾，而非协议级断流
+    assert events[-1]["type"] == "error"
+    assert "boom" in events[-1]["detail"] or "500" in events[-1]["detail"]

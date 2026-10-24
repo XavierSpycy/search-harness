@@ -1,7 +1,10 @@
 import asyncio
+import json
 
-from search_harness.graph import Graph, rollout
+from search_harness.graph import Graph, ShadowConfig, rollout
 from search_harness.nodes import BaseNode
+
+from helpers import capture_trace_logger
 
 
 class AccumNode(BaseNode):
@@ -30,3 +33,24 @@ def test_grouping_and_isolation():
     assert all(t.final_payload["total"] == 2 for t in groups[0])
     assert all(t.final_payload["total"] == 12 for t in groups[1])
     assert all(t.terminated for g in groups for t in g)
+
+
+def test_rollout_emits_traces_with_shadow():
+    with capture_trace_logger() as stream:
+        asyncio.run(
+            rollout(
+                make_graph(),
+                [{"start": 0, "total": 0}],
+                n_per_prompt=2,
+                shadow=ShadowConfig(sampling_rate=1.0),
+            )
+        )
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+    for line in lines:
+        data = json.loads(line)
+        assert data["event"] == "trace"
+        assert data["meta"]["trace_id"]
+        # run 产出的轨迹 final_payload 与末步快照一致：序列化时省略该 key
+        assert data["steps"][-1]["payload"]["total"] == 2
