@@ -90,6 +90,7 @@ class Runner:
         }
 
         start = perf_counter()
+        call_start = len(self._llm_calls)
         token = current_call_sink.set(self._llm_calls)
         try:
             await self._graph.get_node(node_name).forward(self._payload)
@@ -107,13 +108,19 @@ class Runner:
         finally:
             current_call_sink.reset(token)
 
+        call_end = len(self._llm_calls)
         next_node = self._graph.route(node_name, self._payload)
 
         # 快照而非引用：payload 后续会被其他节点原地修改；
         # StepRecord 与观察者（Tracer/StepResult）共享同一份快照
         snapshot = self._snapshot(self._payload)
         self._steps.append(
-            StepRecord(node=node_name, payload=snapshot or {}, latency_ms=latency_ms)
+            StepRecord(
+                node=node_name,
+                payload=snapshot or {},
+                latency_ms=latency_ms,
+                call_range=(call_start, call_end) if call_end > call_start else None,
+            )
         )
         if self._tracer:
             self._tracer.on_step(node_name, snapshot or {}, latency_ms)

@@ -124,6 +124,8 @@ def trajectory_to_dict(trajectory: Trajectory) -> Dict[str, Any]:
                 "node": step.node,
                 "payload": _encode(step.payload),
                 "latency_ms": step.latency_ms,
+                # 旧行缺省 None：训练折叠对旧轨迹无归因，需报告而非猜测
+                "call_range": list(step.call_range) if step.call_range else None,
             }
             for step in trajectory.steps
         ],
@@ -154,6 +156,7 @@ def trajectory_from_dict(data: Dict[str, Any]) -> Trajectory:
             node=step["node"],
             payload=_decode(step["payload"]),
             latency_ms=step["latency_ms"],
+            call_range=tuple(step["call_range"]) if step.get("call_range") else None,
         )
         for step in data.get("steps") or []
     ]

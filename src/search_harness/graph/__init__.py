@@ -13,3 +13,12 @@ from .trace_io import (
 )
 from .replay import replay_fork
 from .shadow import ShadowConfig, emit_trace
+from .training import (
+    CallSegment,
+    TrainingSequence,
+    TurnRecorder,
+    parse_action,
+    sglang_logprobs_extractor,
+    trajectory_segments,
+    openai_logprobs_extractor,
+)

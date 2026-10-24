@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
 
@@ -7,6 +7,9 @@ class StepRecord:
     node: str
     payload: Dict[str, Any]
     latency_ms: float
+    # 本步产生的 LLM 调用在 trajectory.llm_calls 中的区间 [start, end)；
+    # 纯 tool 步（无 LLM 调用）为 None。训练折叠按此归因策略 token
+    call_range: Optional[Tuple[int, int]] = None
 
 
 @dataclass(kw_only=True)
