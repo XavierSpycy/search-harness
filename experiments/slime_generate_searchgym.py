@@ -29,6 +29,7 @@ from slime.utils.types import Sample
 from search_harness.engines.crawl.meilisearch import MeiliCrawlEngine
 from search_harness.engines.search.meilisearch import MeiliSearchEngine
 from experiments.rewards import searchgym_f1_score
+from search_harness.graph import TurnRecorder, configure_trace_logging, log_trajectory
 
 SEARCHGYM_CONFIGS = {
     "max_turns": 16,
@@ -121,6 +122,12 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
     state = GenerateState(args)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
+    # 训练 trace：每个策略回合记录进 harness 标准轨迹（含 call_range 归因）
+    configure_trace_logging()
+    recorder = TurnRecorder()
+    done = False
+    truncated = False
+
     prompt_text = sample.prompt + "<think>"
     prompt_tokens_ids = state.tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
     sample.tokens = list(prompt_tokens_ids)
@@ -147,8 +154,13 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
 
         output = await post(url, payload)
 
+        # 回合记录：prompt 为该回合发送的完整请求文本（含累积响应与观察），
+        # 折叠时 prompt 侧 token 与推理端严格对齐
+        recorder.record_turn({"prompt": payload["text"], "turn": _turn_idx}, output)
+
         if output["meta_info"]["finish_reason"]["type"] == "abort":
             sample.status = Sample.Status.ABORTED
+            log_trajectory(recorder.finish({"turn": _turn_idx}, terminated=False))
             return sample
 
         cur_response = output["text"]
@@ -175,6 +187,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
             rollout_log_probs += cur_response_log_probs
 
         if output["meta_info"]["finish_reason"]["type"] == "length":
+            truncated = True
             break
 
         action, content = _parse_action(cur_response)
@@ -184,6 +197,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
         elif action == "access":
             next_obs = "\n\n" + await _access_observation(content) + "\n<think>\n"
         elif action == "answer":
+            done = True
             break
         else:
             # no action tag matched (e.g. stopped at </think>): keep generating
@@ -239,6 +253,17 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
             sample.status = Sample.Status.ABORTED
         case "stop":
             sample.status = Sample.Status.COMPLETED
+
+    # 训练 trace 发射：纯 JSON 行经 search_harness.trace logger 随 ray
+    # 日志落盘，可用 read_trajectories(strict=False) 离线解析
+    truncated = truncated or not done
+    log_trajectory(
+        recorder.finish(
+            {"turns": _turn_idx + 1, "answer": response},
+            terminated=done,
+            truncated=truncated,
+        )
+    )
 
     return sample
 
