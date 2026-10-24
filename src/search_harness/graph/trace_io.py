@@ -1,0 +1,295 @@
+"""Trace 序列化与输出。
+
+服务侧：trace 以结构化日志（stdout 一行纯 JSON）发射，磁盘/收集由
+日志系统负责；离线 shadow 对比与 replay 从重定向的服务日志或日志
+平台里用 tolerant 模式解析回 trajectory。
+
+离线脚本侧：JsonlTraceWriter 作为落盘工具仍可用，记录 schema 与
+日志行完全一致。写方不依赖任何训练概念，格式通过 schema_version 演进。
+
+每条 trace 记录带 `"event": "trace"` 判别字段：混合日志中只有 trace
+行会被解析为 trajectory，外来 JSON 行（即使含 schema_version）当噪音
+跳过；schema 版本不匹配则抛 TraceSchemaError 显式报错，避免离线任务
+在空数据集上静默运行。
+
+payload 中可能包含 dataclass 对象（SearchResult / PageContent /
+Message / ToolCall），序列化时打 `_type` 标签，反序列化按注册表还原；
+未注册的标签保留原 dict（不丢数据、不崩溃），因为 replay 时节点代码
+需要真正的对象。
+"""
+import asyncio
+import json
+import logging
+import math
+import sys
+import threading
+from dataclasses import fields, is_dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterator, Type
+
+from search_harness.engines.schemas import PageContent, SearchResult
+from search_harness.graph.trace import StepRecord, Trajectory
+from search_harness.llm.schemas import Message, ToolCall
+
+# 专用 logger：运维/采集器可按名过滤分流；输出为纯 JSON 行（无日志前缀）
+trace_logger = logging.getLogger("search_harness.trace")
+
+SCHEMA_VERSION = 1
+EVENT_FIELD = "event"
+TRACE_EVENT = "trace"
+
+_TYPE_TAG = "_type"
+
+# 已知可还原的 dataclass 类型注册表；未注册类型保留为 dict 不丢数据
+_REGISTRY: Dict[str, Type] = {}
+
+
+class TraceSchemaError(ValueError):
+    """trace 行 schema 版本不兼容：tolerant 读取不当作噪音静默跳过。"""
+
+
+def register_type(cls: Type) -> Type:
+    _REGISTRY[f"{cls.__module__}.{cls.__qualname__}"] = cls
+    return cls
+
+
+register_type(SearchResult)
+register_type(PageContent)
+register_type(Message)
+register_type(ToolCall)
+
+
+def _encode(value: Any) -> Any:
+    if is_dataclass(value):
+        return {
+            _TYPE_TAG: f"{type(value).__module__}.{type(value).__qualname__}",
+            **{f.name: _encode(getattr(value, f.name)) for f in fields(value)},
+        }
+    if isinstance(value, dict):
+        return {key: _encode(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        # NaN/inf 不是合法 JSON：编码为字符串，严格解析的采集器可正常接收
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, dict):
+        tag = value.get(_TYPE_TAG)
+        if tag is not None and not isinstance(tag, str):
+            # 非字符串 _type 值（dict/list）：普通数据，不当作类型标签
+            tag = None
+        if tag is not None:
+            cls = _REGISTRY.get(tag)
+            if cls is not None:
+                try:
+                    return cls(
+                        **{k: _decode(v) for k, v in value.items() if k != _TYPE_TAG}
+                    )
+                except TypeError:
+                    # 与注册类型撞名的普通数据：按普通 dict 处理，不丢数据不崩溃
+                    pass
+            # 未注册（或重建失败）：保留原样（含 _type 键），不静默剥键
+            return {key: _decode(item) for key, item in value.items()}
+        return {key: _decode(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode(item) for item in value]
+    return value
+
+
+def trajectory_to_dict(trajectory: Trajectory) -> Dict[str, Any]:
+    # final_payload 与最后一步快照相同时省略整个 key（而非写 null）：
+    # trace 体积减半，且读回时能与"显式 null"区分开
+    final_payload = trajectory.final_payload
+    dedup_final = (
+        final_payload is not None
+        and bool(trajectory.steps)
+        and (
+            final_payload is trajectory.steps[-1].payload
+            or final_payload == trajectory.steps[-1].payload
+        )
+    )
+    data = {
+        EVENT_FIELD: TRACE_EVENT,
+        "schema_version": SCHEMA_VERSION,
+        "meta": _encode(trajectory.meta),
+        "initial_payload": _encode(trajectory.initial_payload),
+        "steps": [
+            {
+                "node": step.node,
+                "payload": _encode(step.payload),
+                "latency_ms": step.latency_ms,
+            }
+            for step in trajectory.steps
+        ],
+        "final_payload": _encode(None if dedup_final else final_payload),
+        "terminated": trajectory.terminated,
+        "truncated": trajectory.truncated,
+        "llm_calls": _encode(trajectory.llm_calls),
+    }
+    if dedup_final:
+        del data["final_payload"]
+    return data
+
+
+def trajectory_from_dict(data: Dict[str, Any]) -> Trajectory:
+    if data.get(EVENT_FIELD) != TRACE_EVENT:
+        raise ValueError(f"非 trace 记录（缺少 event={TRACE_EVENT} 判别字段）")
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise TraceSchemaError(
+            f"不支持的 trace schema 版本：{data.get('schema_version')}（当前 {SCHEMA_VERSION}）"
+        )
+    # 显式 JSON null 一律兜底为默认值（与缺省同义），避免对 None 迭代抛 TypeError
+    llm_calls = _decode(data.get("llm_calls") or [])
+    for call in llm_calls:
+        if not (isinstance(call, (list, tuple)) and len(call) == 2):
+            raise ValueError(f"llm_calls 元素必须是 (请求, 响应) 二元组，收到：{call!r}")
+    steps = [
+        StepRecord(
+            node=step["node"],
+            payload=_decode(step["payload"]),
+            latency_ms=step["latency_ms"],
+        )
+        for step in data.get("steps") or []
+    ]
+    if "final_payload" in data:
+        final_payload = _decode(data["final_payload"])
+    elif steps:
+        # to_dict 去重时省略了整个 key：与最后一步快照一致
+        final_payload = steps[-1].payload
+    else:
+        final_payload = None
+    return Trajectory(
+        steps=steps,
+        final_payload=final_payload,
+        terminated=data.get("terminated", False),
+        truncated=data.get("truncated", False),
+        llm_calls=[tuple(call) for call in llm_calls],
+        initial_payload=_decode(data.get("initial_payload")),
+        meta=_decode(data.get("meta") or {}),
+    )
+
+
+# configure_trace_logging 自己安装的 handler 标记：用于识别并重绑过期的 stdout
+_STDOUT_HANDLER_MARKER = "_trace_json_stdout_handler"
+
+
+def configure_trace_logging() -> None:
+    """配置 trace logger，保证 stdout 上始终是纯 JSON 行。
+
+    - propagate 恒设 False（避免根 handler 重复输出/带前缀）；
+    - level 仅在未显式设置（NOTSET）时设为 INFO——外部显式设置的
+      级别视为有意配置，予以尊重；
+    - 本模块的 stdout handler 打标记，stdout 被替换/关闭后自动重绑；
+    - 外部接管者（运维自定义 handler）不受影响。
+    """
+    if trace_logger.level == logging.NOTSET:
+        trace_logger.setLevel(logging.INFO)
+    trace_logger.propagate = False
+
+    ours = [h for h in trace_logger.handlers if getattr(h, _STDOUT_HANDLER_MARKER, False)]
+    for handler in ours:
+        if handler.stream is not sys.stdout:
+            # stdout 已被替换（redirect/capture/嵌入场景）：移除过期绑定
+            trace_logger.removeHandler(handler)
+    if not any(h.stream is sys.stdout for h in ours):
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        setattr(handler, _STDOUT_HANDLER_MARKER, True)
+        trace_logger.addHandler(handler)
+
+
+def log_trajectory(trajectory: Trajectory) -> None:
+    """以结构化日志输出一条 trace（一行 JSON，schema 与落盘格式一致）。
+
+    同步序列化，服务端在 asyncio.to_thread 中调用以免阻塞事件循环。
+    """
+    trace_logger.info(json.dumps(trajectory_to_dict(trajectory), ensure_ascii=False))
+
+
+def _extract_json_span(line: str) -> Any:
+    """tolerant 模式辅助：从带前缀的日志行中提取 JSON 片段。"""
+    start, end = line.find("{"), line.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    return json.loads(line[start : end + 1])
+
+
+class JsonlTraceWriter:
+    """将 trajectory 以 JSONL 追加写入文件（一行一条）。
+
+    供离线脚本/实验使用；在线服务走 log_trajectory，不负责落盘。
+    序列化与磁盘写入在线程中执行，避免阻塞事件循环。
+    """
+
+    def __init__(self, trace_dir: str, filename: str = "traces.jsonl"):
+        self._path = Path(trace_dir) / filename
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._file = None
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _append(self, trajectory: Trajectory) -> None:
+        # 序列化 + 磁盘写入全部在线程中执行，避免阻塞事件循环
+        line = json.dumps(trajectory_to_dict(trajectory), ensure_ascii=False)
+        with self._lock:
+            if self._file is None:
+                self._file = open(self._path, "a", encoding="utf-8")
+            self._file.write(line + "\n")
+            self._file.flush()
+
+    async def write(self, trajectory: Trajectory) -> Path:
+        await asyncio.to_thread(self._append, trajectory)
+        return self._path
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def read_trajectories(path: str, strict: bool = True) -> Iterator[Trajectory]:
+    """按行读回 trajectory（惰性迭代）。
+
+    strict=True：纯 trace 文件，遇到非法行直接报错；
+    strict=False：容忍混合服务日志（访问日志噪音行、带前缀的行、
+    非 UTF-8 字节），只产出 trace 行；但 schema 版本不匹配的 trace
+    行抛 TraceSchemaError 显式报错，绝不静默跳过。
+    """
+    errors = "strict" if strict else "replace"
+    with open(path, encoding="utf-8", errors=errors) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield trajectory_from_dict(json.loads(line))
+            except TraceSchemaError:
+                raise
+            except json.JSONDecodeError:
+                if strict:
+                    raise
+                try:
+                    span = _extract_json_span(line)
+                except (json.JSONDecodeError, ValueError):
+                    # 花括号噪音行提取失败：当噪音跳过，不让异常逃出 tolerant 处理
+                    span = None
+                if span is None:
+                    continue
+                try:
+                    yield trajectory_from_dict(span)
+                except TraceSchemaError:
+                    raise
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    continue
+            except (ValueError, TypeError, AttributeError, KeyError):
+                if strict:
+                    raise
