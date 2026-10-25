@@ -10,10 +10,12 @@ from search_harness.graph import (
     JsonlTraceWriter,
     Runner,
     TraceSchemaError,
+    emit_training_trace,
     read_trajectories,
     trajectory_from_dict,
     trajectory_to_dict,
 )
+from search_harness.graph import trace_io as trace_io_module
 from search_harness.graph.trace_io import SCHEMA_VERSION, log_trajectory, log_trajectory_safely
 from search_harness.llm.schemas import Message
 from search_harness.nodes import BaseNode
@@ -329,3 +331,66 @@ def test_trajectory_requires_keyword_args():
         raise AssertionError("should have raised")
     except TypeError:
         pass
+
+
+# ---- 训练侧 trace 落盘（emit_training_trace）----
+
+
+def _reset_training_writer(monkeypatch):
+    monkeypatch.setattr(trace_io_module, "_training_writer_initialized", False)
+    monkeypatch.setattr(trace_io_module, "_training_writer", None)
+
+
+def test_training_trace_writes_per_process_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_OUTPUT_DIR", str(tmp_path))
+    _reset_training_writer(monkeypatch)
+
+    trajectory = asyncio.run(Runner(make_loop_graph()).run({"count": 0}))
+    assert asyncio.run(emit_training_trace(trajectory)) is True
+
+    import os
+
+    expected = tmp_path / f"traces_pid{os.getpid()}.jsonl"
+    assert expected.exists()
+    restored = list(read_trajectories(str(expected)))
+    assert len(restored) == 1
+    assert restored[0].final_payload["count"] == 3
+    # 行内容与落盘 schema 一致（非日志前缀格式）
+    first_line = expected.read_text(encoding="utf-8").splitlines()[0]
+    assert json.loads(first_line)["event"] == "trace"
+
+
+def test_training_trace_writer_is_per_process_singleton(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_OUTPUT_DIR", str(tmp_path))
+    _reset_training_writer(monkeypatch)
+
+    import os
+
+    writer1 = trace_io_module._get_training_writer()
+    writer2 = trace_io_module._get_training_writer()
+    assert writer1 is writer2  # 单例
+    assert os.getpid() != 0  # 文件名来自 pid（每进程一个文件，防跨进程交错）
+    writer1.close()
+
+
+def test_training_trace_falls_back_to_logger_without_env(monkeypatch):
+    monkeypatch.delenv("TRACE_OUTPUT_DIR", raising=False)
+    _reset_training_writer(monkeypatch)
+
+    trajectory = asyncio.run(Runner(make_loop_graph()).run({"count": 0}))
+    with capture_trace_logger() as stream:
+        assert asyncio.run(emit_training_trace(trajectory)) is True
+    data = json.loads(stream.getvalue().strip())
+    assert data["event"] == "trace"
+    assert trace_io_module._get_training_writer() is None
+
+
+def test_training_trace_failure_returns_false(tmp_path, monkeypatch):
+    # 落盘目录不可写（文件当父目录 → mkdir 失败）：失败只返回 False，绝不上抛
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    monkeypatch.setenv("TRACE_OUTPUT_DIR", str(blocker / "sub"))
+    _reset_training_writer(monkeypatch)
+
+    trajectory = asyncio.run(Runner(make_loop_graph()).run({"count": 0}))
+    assert asyncio.run(emit_training_trace(trajectory)) is False

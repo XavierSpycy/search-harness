@@ -32,7 +32,7 @@ from search_harness.engines.search.meilisearch import MeiliSearchEngine
 from search_harness.graph import (
     TurnRecorder,
     configure_trace_logging,
-    log_trajectory_safely,
+    emit_training_trace,
 )
 
 # 训练 trace 是旁路产物：所有胶水调用带防护，发射失败只告警，
@@ -178,7 +178,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
 
         if output["meta_info"]["finish_reason"]["type"] == "abort":
             sample.status = Sample.Status.ABORTED
-            log_trajectory_safely(
+            await emit_training_trace(
                 recorder.finish({"turn": _turn_idx}, terminated=False)
             )
             return sample
@@ -278,7 +278,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
     # 日志落盘，可用 read_trajectories(strict=False) 离线解析；
     # 带防护：发射失败只告警，绝不影响训练
     truncated = truncated or not done
-    log_trajectory_safely(
+    await emit_training_trace(
         recorder.finish(
             {"turns": _turn_idx + 1, "answer": response},
             terminated=done,
