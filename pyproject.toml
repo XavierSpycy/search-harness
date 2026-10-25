@@ -42,6 +42,9 @@ docs = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# experiments/ 与 scripts/ 不打进 wheel（hatch 只打包 src/search_harness），
+# 测试需要仓库根在 import path 上——裸 pytest 与 python -m pytest 行为一致化
+pythonpath = ["."]
 
 
 [tool.hatch.build.targets.wheel]
