@@ -11,6 +11,10 @@ class MeiliCrawlEngine(BaseCrawlEngine):
     the document's full ``content`` field (the <access> action).
     """
 
+    # 无网络：合成 URL（data.storage.net 等）不做 SSRF/DNS 校验，
+    # 离线训练/评测环境可用
+    requires_public_urls = False
+
     def __init__(self, search_engine: MeiliSearchEngine):
         # 无自有网络连接（委托 search engine 的内存缓存）：不设熔断 key
         super().__init__()

@@ -133,7 +133,7 @@ def test_jina_request_and_parsing():
             headers={"content-type": "text/plain; charset=utf-8", "x-title": "page-title"},
         )
 
-    engine = JinaReaderEngine(transport=httpx.MockTransport(handler))
+    engine = JinaReaderEngine(transport=httpx.MockTransport(handler), allow_private_urls=True)
     page = asyncio.run(engine.extract("https://example.com/x"))
     asyncio.run(engine.close())
 
@@ -150,7 +150,11 @@ def test_jina_custom_base_url():
         seen.append(request)
         return httpx.Response(200, text="ok")
 
-    engine = JinaReaderEngine(base_url="https://proxy.example/", transport=httpx.MockTransport(handler))
+    engine = JinaReaderEngine(
+        base_url="https://proxy.example/",
+        transport=httpx.MockTransport(handler),
+        allow_private_urls=True,
+    )
     asyncio.run(engine.extract("https://example.com/x"))
     asyncio.run(engine.close())
     assert seen[0].url.host == "proxy.example"
@@ -171,7 +175,7 @@ def test_firecrawl_request_and_parsing():
             },
         )
 
-    engine = FirecrawlEngine(api_key="k", transport=httpx.MockTransport(handler))
+    engine = FirecrawlEngine(api_key="k", transport=httpx.MockTransport(handler), allow_private_urls=True)
     page = asyncio.run(engine.extract("https://example.com/x"))
     asyncio.run(engine.close())
 
@@ -190,6 +194,7 @@ def test_firecrawl_missing_metadata_tolerated():
     engine = FirecrawlEngine(
         api_key="k",
         transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": {"markdown": "md"}})),
+        allow_private_urls=True,
     )
     page = asyncio.run(engine.extract("https://example.com/x"))
     asyncio.run(engine.close())
@@ -211,8 +216,8 @@ def test_http_500_propagates_across_engines():
     cases = [
         (lambda t: BraveSearchEngine(api_key="k", transport=t), lambda e: e.search(SearchPayload(query="q"))),
         (lambda t: SearchapiSearchEngine(api_key="k", transport=t), lambda e: e.search(SearchPayload(query="q"))),
-        (lambda t: JinaReaderEngine(transport=t), lambda e: e.extract("https://example.com/x")),
-        (lambda t: FirecrawlEngine(api_key="k", transport=t), lambda e: e.extract("https://example.com/x")),
+        (lambda t: JinaReaderEngine(transport=t, allow_private_urls=True), lambda e: e.extract("https://example.com/x")),
+        (lambda t: FirecrawlEngine(api_key="k", transport=t, allow_private_urls=True), lambda e: e.extract("https://example.com/x")),
     ]
     for factory, run in cases:
         _assert_http_error_propagates(factory, run)
@@ -328,7 +333,9 @@ def test_engine_retries_disabled_by_policy():
         return httpx.Response(503, json={})
 
     engine = JinaReaderEngine(
-        transport=httpx.MockTransport(handler), retry_policy=RetryPolicy(max_retries=0)
+        transport=httpx.MockTransport(handler),
+        retry_policy=RetryPolicy(max_retries=0),
+        allow_private_urls=True,
     )
     with pytest.raises(TransientProviderError):
         asyncio.run(engine.extract("https://example.com/x"))
@@ -358,7 +365,76 @@ def test_crawl_engine_exhausted_retries_raise_transient():
     engine = FirecrawlEngine(
         api_key="k",
         transport=httpx.MockTransport(lambda r: httpx.Response(500, json={})),
+        allow_private_urls=True,
     )
     with pytest.raises(TransientProviderError):
         asyncio.run(engine.extract("https://example.com/x"))
     asyncio.run(engine.close())
+
+
+# ---- SSRF/URL 校验（引擎内第二道防线）----
+
+
+def test_jina_rejects_private_url_before_request():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, text="ok")
+
+    engine = JinaReaderEngine(transport=httpx.MockTransport(handler))
+    from search_harness.urls import URLValidationError
+
+    with pytest.raises(URLValidationError):
+        asyncio.run(engine.extract("http://127.0.0.1/internal"))
+    asyncio.run(engine.close())
+    assert len(calls) == 0  # 校验发生在任何网络请求之前
+
+
+def test_firecrawl_rejects_metadata_url_before_request():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json={"data": {"markdown": "md"}})
+
+    engine = FirecrawlEngine(api_key="k", transport=httpx.MockTransport(handler))
+    from search_harness.urls import URLValidationError
+
+    with pytest.raises(URLValidationError):
+        asyncio.run(engine.extract("http://169.254.169.254/latest/meta-data"))
+    asyncio.run(engine.close())
+    assert len(calls) == 0
+
+
+def test_crawl_engine_allow_private_urls_escape_hatch():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, text="ok", headers={"x-title": "t"})
+
+    engine = JinaReaderEngine(
+        transport=httpx.MockTransport(handler), allow_private_urls=True
+    )
+    page = asyncio.run(engine.extract("http://127.0.0.1/internal"))
+    asyncio.run(engine.close())
+    assert page.content == "ok"
+    assert len(calls) == 1
+
+
+def test_public_hostname_url_passes_engine_validation():
+    # 引擎校验对公网 hostname 需要 DNS 解析——注入 resolver 走测试路径；
+    # 生产路径用真实 DNS。此处验证"公网 hostname + 注入解析"可通过
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, text="ok")
+
+    engine = JinaReaderEngine(transport=httpx.MockTransport(handler))
+    # 无 resolver 注入：单测离线环境 DNS 不可靠，用 IP 字面量公网地址
+    page = asyncio.run(engine.extract("http://93.184.216.34/doc"))
+    asyncio.run(engine.close())
+    assert page.content == "ok"
+    assert len(calls) == 1

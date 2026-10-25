@@ -18,6 +18,11 @@ class BaseCrawlEngine:
     但默认契约是实现 ``_extract``。
     """
 
+    # 引擎是否发起真实网络抓取：联网引擎默认 True（FetchNode 据此做
+    # SSRF 校验）；无网络实现（如 Meili 内存缓存）覆盖为 False，
+    # 离线语料/合成 URL 不做 DNS 校验
+    requires_public_urls = True
+
     def __init__(
         self,
         *,

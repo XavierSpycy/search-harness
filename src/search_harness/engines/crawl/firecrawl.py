@@ -5,6 +5,7 @@ import httpx
 from search_harness.engines.crawl.base import BaseCrawlEngine
 from search_harness.engines.schemas import PageContent
 from search_harness.resilience import BreakerRegistry, RetryPolicy
+from search_harness.urls import validate_public_url
 
 
 class FirecrawlEngine(BaseCrawlEngine):
@@ -17,9 +18,11 @@ class FirecrawlEngine(BaseCrawlEngine):
         transport: httpx.AsyncBaseTransport | None = None,
         retry_policy: Optional[RetryPolicy] = None,
         breaker_registry: Optional[BreakerRegistry] = None,
+        allow_private_urls: bool = False,
     ):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
+        self._allow_private_urls = allow_private_urls
         super().__init__(
             retry_policy=retry_policy,
             breaker_registry=breaker_registry,
@@ -31,6 +34,8 @@ class FirecrawlEngine(BaseCrawlEngine):
         )
 
     async def _extract(self, url: str) -> PageContent:
+        # 库调用方直连引擎也受 SSRF 防护（FetchNode 之外的第二道防线）
+        await validate_public_url(url, allow_private=self._allow_private_urls)
         response = await self._client.post(
             f"{self._base_url}/v1/scrape",
             headers={"Authorization": f"Bearer {self._api_key}"},
