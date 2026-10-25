@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-10-25
+
 ### Added
 
 - **统一重试 + 熔断层**（`resilience.py`）：指数退避重试（LLM 2 次 / 引擎 1 次，env 可配可关）、令牌+代数熔断状态机（per-provider 隔离、迟到完成不污染状态、取消释放探测槽）、异常归一化（408/429/5xx/超时/传输→transient；4xx/畸形响应→permanent，不计熔断）
