@@ -255,7 +255,8 @@ def run_pipeline(args):
                 if cls == "parallel_diff_type":
                     question = f"Q1: {sub_questions[0]}\nQ2: {sub_questions[1]}\n\nPlease Answer both questions."
                     answer = ", ".join(
-                        llm_stages._comma_format(a, t) for a, t in zip(record["answers"], record["answer_type"])
+                        llm_stages._comma_format(a, t)
+                        for a, t in zip(record["answers"], record["answer_type"], strict=False)
                     )
                 elif cls == "parallel_same_type_entity":
                     attr = record["same_numerical_attribute"][0].replace("_", " ")

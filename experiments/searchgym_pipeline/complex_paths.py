@@ -112,7 +112,7 @@ def build_parallel_numerical(paths, quota_per_kind, *, seed=42, max_attempts=200
     out = []
     counters = {"ss": 0, "sm": 0, "mm": 0}
     signature_seen = set()
-    for answer_type, p1, p2 in _iter_pairs(grouped, rng, max_attempts, signature_seen):
+    for _answer_type, p1, p2 in _iter_pairs(grouped, rng, max_attempts, signature_seen):
         kind = _hop_kind(p1, p2)
         if counters[kind] >= quota_per_kind[kind]:
             continue
@@ -237,7 +237,6 @@ def build_parallel_diff_type(paths, quota_per_kind, *, seed=42, max_attempts=200
 
 def build_combo(paths, quota_per_total_hop, *, seed=42, max_attempts=20000):
     """Chain two disjoint paths where p1's answer entity is p2's start."""
-    rng = random.Random(seed)
     by_first_name = defaultdict(list)
     for p in paths:
         if p["path_length"] <= 6:

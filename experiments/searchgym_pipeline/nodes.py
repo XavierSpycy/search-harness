@@ -8,8 +8,6 @@ import random
 
 from experiments.searchgym_pipeline.schema import (
     OPTIONAL_PROBABILITY,
-    POST_ABSTRACT_RELATIONS,
-    SCHEMA,
     VALUE_TYPE_LABELS,
 )
 
@@ -191,7 +189,6 @@ def build_person_nodes(names, cities, universities, companies, countries, rng):
     for node in nodes:
         birth_year = node["attributes"]["birth_year"]["name"]
         age = 2025 - birth_year
-        gender = node["attributes"]["gender"]["name"]
         # parents: young persons get a father/mother
         if age <= 40 and "father" not in node["attributes"] and rng.random() < OPTIONAL_PROBABILITY["father"]:
             candidates = [

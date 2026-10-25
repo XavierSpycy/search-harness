@@ -29,8 +29,10 @@ class MeiliSearchEngine(BaseSearchEngine):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._index_name = index_name
-        self._timeout = timeout
-        self._transport = transport
+        # 长生命周期 client：复用连接池，可注入 MockTransport 供测试与重试/熔断
+        self._client = httpx.AsyncClient(
+            timeout=timeout, transport=transport, follow_redirects=False
+        )
         # url -> full content, filled by search() (reference SearchGym client
         # behaviour); access() reads only from here, never the server
         self._content_cache: dict[str, str] = {}
@@ -41,21 +43,17 @@ class MeiliSearchEngine(BaseSearchEngine):
             "Content-Type": "application/json",
         }
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=self._timeout, transport=self._transport)
-
     async def search(self, payload: SearchPayload) -> list[SearchResult]:
         query = (payload.query or "").strip()
         if not query:
             return []
-        async with self._client() as client:
-            response = await client.post(
-                f"{self._base_url}/indexes/{self._index_name}/search",
-                headers=self._headers(),
-                json={"q": query, "limit": payload.max_results},
-            )
-            response.raise_for_status()
-            hits = response.json().get("hits", [])
+        response = await self._client.post(
+            f"{self._base_url}/indexes/{self._index_name}/search",
+            headers=self._headers(),
+            json={"q": query, "limit": payload.max_results},
+        )
+        response.raise_for_status()
+        hits = response.json().get("hits", [])
 
         results = []
         for i, hit in enumerate(hits):
@@ -83,3 +81,6 @@ class MeiliSearchEngine(BaseSearchEngine):
         return an empty string.
         """
         return self._content_cache.get(url, "")
+
+    async def close(self) -> None:
+        await self._client.aclose()

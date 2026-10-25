@@ -461,7 +461,6 @@ def convert_samples_to_train_data(args, samples):
             rollout_ids[i] = tmp_id
             existed.add(tmp_id)
 
-    n = len(samples)
     entries = {
         "tokens": [],
         "response_lengths": [],
@@ -548,7 +547,6 @@ def opsd_custom_loss(args, batch, logits, sum_of_sample_mean):
 
     Requires CP=1 (positional pairing) and DP=1.
     """
-    import torch
     from slime.backends.megatron_utils.loss import get_responses
 
     unconcat_tokens = batch["unconcat_tokens"]

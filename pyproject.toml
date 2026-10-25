@@ -16,6 +16,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
 ]
 # Data pipelines, experiment hooks (opsd/rewards/prepare_*) and their tests.
 # Everything under experiments/ and tests/ runs with core + dev + experiments;
@@ -31,7 +33,43 @@ mcp = [
 server = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "pydantic>=2",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/search_harness"]
+
+# Lint 护栏：只做 lint 不强制 format（避免全仓库格式化大 diff）。
+# E501 忽略：中文 docstring/长 URL 行人工换行收益低。
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "ASYNC"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# __init__.py 的 import 是包公共 API 的 re-export，不视为未使用
+"__init__.py" = ["F401"]
+
+# 行覆盖率 90% 硬门槛（不启用 branch）；平台专用分支用 # pragma: no cover
+[tool.coverage.run]
+source = ["src/search_harness"]
+branch = false
+omit = []
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+fail_under = 90
+show_missing = true
+

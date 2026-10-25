@@ -45,7 +45,7 @@ def build_dataset(data_dir: str, stage: int, max_samples=None, seed=42):
     rows = []
     train_path = os.path.join(data_dir, f"stage{stage}", f"stage{stage}_train.jsonl")
     with open(train_path, encoding="utf-8") as f:
-        for i, line in enumerate(f):
+        for line in f:
             if max_samples is not None and len(rows) >= max_samples:
                 break
             item = json.loads(line)

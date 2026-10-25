@@ -1,11 +1,10 @@
 from typing import Any, Dict, Optional
 
+from search_harness.config.constant.prompts import REFLECT_SYSTEM_PROMPT
 from search_harness.llm.base import BaseClient
 from search_harness.llm.schemas import Message, Tool
 from search_harness.nodes.base import BaseNode
 from search_harness.nodes.context import build_evidence_context
-from search_harness.config.constant.prompts import REFLECT_SYSTEM_PROMPT
-
 
 JUDGE_EVIDENCE_TOOL = Tool(
     name="judge_evidence",
@@ -44,7 +43,13 @@ class ReflectNode(BaseNode):
             tools=[JUDGE_EVIDENCE_TOOL],
             tool_choice="required",
         )
+        if not response.tool_calls:
+            raise ValueError("LLM 未返回 judge_evidence 工具调用（tool_calls 为空）")
         arguments = response.tool_calls[0].arguments
+        if "action" not in arguments:
+            raise ValueError(
+                f"judge_evidence 调用缺少必填参数 action（收到 {sorted(arguments)}）"
+            )
         payload["action"] = arguments["action"]
         payload["next_query"] = arguments.get("next_query", "")
         payload["fetch_indices"] = arguments.get("fetch_indices", [])

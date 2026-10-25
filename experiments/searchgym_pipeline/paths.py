@@ -131,6 +131,6 @@ def build_paths(edges, per_hop_quotas: dict, *, seed: int = 42) -> list:
     formatted = []
     # shuffle class-interleaved paths for output variety
     rng.shuffle(all_paths)
-    for require_access, path in all_paths:
+    for _require_access, path in all_paths:
         formatted.append(_format_path(path, counter_by_hop))
     return formatted
