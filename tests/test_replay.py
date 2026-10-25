@@ -149,3 +149,15 @@ def test_replay_empty_trajectory_rejected():
         raise AssertionError("should have raised")
     except ValueError:
         pass
+
+
+def test_replay_rejects_truncated_trace():
+    # 服务侧发射上限截断过的轨迹：payload 已打标记，replay 必须显式拒绝
+    # 而不是基于垃圾快照静默产出错误结论
+    import pytest
+
+    graph = make_loop_graph()
+    original = asyncio.run(Runner(graph).run({"count": 0}))
+    original.meta["emit_truncated"] = True
+    with pytest.raises(ValueError, match="截断"):
+        asyncio.run(replay_fork(graph, original, fork_step=1))

@@ -36,12 +36,13 @@ import asyncio
 import json
 import logging
 import math
+import os
 import sys
 import threading
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, Type
+from typing import Any, Dict, Iterator, Optional, Type
 
 from search_harness.engines.schemas import PageContent, SearchResult
 from search_harness.graph.trace import StepRecord, Trajectory
@@ -49,6 +50,7 @@ from search_harness.llm.schemas import Message, ToolCall
 
 # 专用 logger：运维/采集器可按名过滤分流；输出为纯 JSON 行（无日志前缀）
 trace_logger = logging.getLogger("search_harness.trace")
+_logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 EVENT_FIELD = "event"
@@ -227,7 +229,128 @@ def log_trajectory(trajectory: Trajectory) -> None:
 
     同步序列化，服务端在 asyncio.to_thread 中调用以免阻塞事件循环。
     """
-    trace_logger.info(json.dumps(trajectory_to_dict(trajectory), ensure_ascii=False))
+    _emit_data(trajectory_to_dict(trajectory))
+
+
+def _emit_data(data: Dict[str, Any], line: Optional[str] = None) -> int:
+    """发射一行 trace JSON；返回发射字节数（UTF-8）。
+
+    line 可选：调用方已序列化过（字节数预检）时复用，避免 8MB 级
+    数据的重复 dumps/encode。
+    """
+    if line is None:
+        line = json.dumps(data, ensure_ascii=False)
+    trace_logger.info(line)
+    return len(line.encode("utf-8"))
+
+
+# ---- 服务侧发射大小上限 ----
+
+DEFAULT_MAX_TRACE_BYTES = 8_000_000
+_MIN_TRACE_BYTES = 1024
+
+_TRUNCATION_META_KEYS = ("trace_id", "graph_hash", "emit_truncated", "emit_original_bytes")
+
+
+@dataclass
+class TraceEmitResult:
+    """发射结果：ok 成功、truncated 是否截断、字节数统计。"""
+
+    ok: bool
+    truncated: bool
+    original_bytes: int
+    emitted_bytes: int
+
+
+def log_trajectory_bounded_safely(
+    trajectory: Trajectory, max_bytes: Optional[int] = None
+) -> TraceEmitResult:
+    """带大小上限的安全发射：超限按三级截断，原 trajectory 绝不修改。
+
+    - max_bytes=None：默认 8MB；``<= 0`` 关闭上限（与 log_trajectory 等价）；
+    - 一级：删 llm_calls；二级：steps payload 替换为 ``{"_truncated": true}``、
+      清 initial/final_payload（保留 node/latency_ms/call_range 与步数）；
+      三级：meta 只保留 trace_id/graph_hash 与截断标记；
+    - 每一级都重测字节数，兜底输出最小合法 v1 envelope；
+    - 截断行可被 read_trajectories 正常解析，但 replay 前必须检查
+      ``meta["emit_truncated"]``（payload 已不可用）。
+
+    训练侧（slime 胶水）不用此函数：折叠需要完整 steps，训练 trace
+    不截断。
+    """
+    if max_bytes is None:
+        max_bytes = DEFAULT_MAX_TRACE_BYTES
+    if max_bytes <= 0:
+        return _emit_plain_safely(trajectory)
+    cap = max(max_bytes, _MIN_TRACE_BYTES)
+    try:
+        data = trajectory_to_dict(trajectory)
+        # 不可序列化对象在 json.dumps 才暴露（_encode 对未知类型原样保留）
+        line = json.dumps(data, ensure_ascii=False)
+        original = len(line.encode("utf-8"))
+    except Exception:
+        _logger.warning("trace 序列化失败（不影响主流程）", exc_info=True)
+        return TraceEmitResult(ok=False, truncated=False, original_bytes=0, emitted_bytes=0)
+
+    if original <= cap:
+        # 复用已序列化的行：不做二次 dumps
+        emitted = _emit_data(data, line=line)
+        return TraceEmitResult(ok=True, truncated=False, original_bytes=original, emitted_bytes=emitted)
+
+    # 一级截断：清空 llm_calls（保留键，读侧缺省语义一致）+ 打标记
+    # （复制数据，不动原 trajectory）
+    truncated = dict(data)
+    truncated["llm_calls"] = []
+    meta = truncated.setdefault("meta", {})
+    if not isinstance(meta, dict):
+        meta = truncated["meta"] = {}
+    meta["emit_truncated"] = True
+    meta["emit_original_bytes"] = original
+    if _fits(truncated, cap):
+        return _emit_result(truncated, original, truncated_flag=True)
+
+    # 二级截断：steps payload 全打标记，清 payload 快照
+    for step in truncated.get("steps", []):
+        step["payload"] = {"_truncated": True}
+    truncated.pop("initial_payload", None)
+    truncated.pop("final_payload", None)
+    if _fits(truncated, cap):
+        return _emit_result(truncated, original, truncated_flag=True)
+
+    # 三级截断：meta 只保留标识字段 + 步序摘要，steps 清空——
+    # 步数多时 steps 行本身就可能超限，只有清空才能保证 <= cap
+    steps = truncated.get("steps", [])
+    meta["emit_step_count"] = len(steps)
+    meta["emit_step_nodes"] = [step["node"] for step in steps]
+    truncated["steps"] = []
+    truncated["meta"] = {
+        key: meta[key]
+        for key in ("trace_id", "graph_hash", "emit_truncated", "emit_original_bytes", "emit_step_count", "emit_step_nodes")
+        if key in meta
+    }
+    return _emit_result(truncated, original, truncated_flag=True)
+
+
+def _fits(data: Dict[str, Any], cap: int) -> bool:
+    return len(json.dumps(data, ensure_ascii=False).encode("utf-8")) <= cap
+
+
+def _emit_result(data: Dict[str, Any], original: int, truncated_flag: bool) -> TraceEmitResult:
+    emitted = _emit_data(data)
+    return TraceEmitResult(
+        ok=True, truncated=truncated_flag, original_bytes=original, emitted_bytes=emitted
+    )
+
+
+def _emit_plain_safely(trajectory: Trajectory) -> TraceEmitResult:
+    try:
+        emitted = _emit_data(trajectory_to_dict(trajectory))
+    except Exception:
+        _logger.warning("trace 发射失败（不影响主流程）", exc_info=True)
+        return TraceEmitResult(ok=False, truncated=False, original_bytes=0, emitted_bytes=0)
+    return TraceEmitResult(
+        ok=True, truncated=False, original_bytes=emitted, emitted_bytes=emitted
+    )
 
 
 def log_trajectory_safely(trajectory: Trajectory) -> bool:
@@ -243,6 +366,52 @@ def log_trajectory_safely(trajectory: Trajectory) -> bool:
         logging.getLogger(__name__).warning(
             "trace 发射失败（不影响主流程）", exc_info=True
         )
+        return False
+
+
+# ---- 训练侧落盘 sink ----
+
+# 字符串注解：JsonlTraceWriter 类定义在本模块后面
+_training_writer: Optional["JsonlTraceWriter"] = None
+_training_writer_initialized = False
+
+
+def _get_training_writer() -> Optional["JsonlTraceWriter"]:
+    """训练侧 trace 落盘 writer（每进程单例，惰性初始化）。
+
+    ``TRACE_OUTPUT_DIR`` 设置时启用：每进程一个文件
+    （``traces_pid{pid}.jsonl``）——ray worker 是独立进程，跨进程写
+    同一文件会交错损坏；未设置返回 None（退回 logger，进 ray 日志）。
+    """
+    global _training_writer, _training_writer_initialized
+    if not _training_writer_initialized:
+        _training_writer_initialized = True
+        out_dir = os.environ.get("TRACE_OUTPUT_DIR")
+        if out_dir:
+            _training_writer = JsonlTraceWriter(
+                out_dir, filename=f"traces_pid{os.getpid()}.jsonl"
+            )
+    return _training_writer
+
+
+async def emit_training_trace(trajectory: Trajectory) -> bool:
+    """训练侧 trace 发射（100% 全量，不采样——训练 trace 是分析资产）。
+
+    - ``TRACE_OUTPUT_DIR`` 设置：落盘独立 JSONL（每进程一个文件），
+      ray 日志保持可检索、文件独立打包/清理；
+    - 未设置：退回 logger 发射（现状，随 ray 日志收集）。
+
+    带防护：失败只告警、返回 False，绝不影响训练 rollout。
+    """
+    try:
+        writer = _get_training_writer()
+        if writer is not None:
+            await writer.write(trajectory)
+        else:
+            log_trajectory_safely(trajectory)
+        return True
+    except Exception:
+        _logger.warning("训练 trace 发射失败（不影响训练）", exc_info=True)
         return False
 
 

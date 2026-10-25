@@ -283,3 +283,68 @@ def test_unhandled_exception_handler_sanitized():
         assert body["error"]["detail"] == "internal server error"
         assert body["error"]["error_id"]
         assert "leak-me-please" not in response.text
+
+
+def test_shadow_trace_truncated_under_small_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "1")
+    big_answer = "答" * 5000
+
+    def handler(request):
+        body = json.loads(request.content)
+        if body.get("stream"):
+            payload = (
+                f'data: {{"choices":[{{"delta":{{"content":"{big_answer}"}}}}]}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200, content=payload.encode(), headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "understand_query",
+                                        "arguments": json.dumps(
+                                            {"rewritten_query": "q", "need_search": False}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    with capture_trace_logger() as stream:
+        client = ChatCompletionsClient(
+            api_key="test", base_url="http://test", transport=httpx.MockTransport(handler)
+        )
+        with TestClient(
+            create_app(client=client, search=None, crawl=None, trace_max_bytes=2048)
+        ) as c:
+            response = c.post("/search", json={"query": "你好"})
+            assert response.status_code == 200
+            done = parse_sse(response.text)[-1]
+            # 截断只影响 trace 旁路产物：响应本体完整
+            assert done["type"] == "done"
+            assert done["answer"] == big_answer
+
+    # 发射的 trace 带截断标记，且可被 tolerant 解析
+    data = json.loads(stream.getvalue().strip())
+    assert data["meta"]["emit_truncated"] is True
+    assert data["meta"]["emit_original_bytes"] > 2048
+    log_file = tmp_path / "service.log"
+    log_file.write_text(stream.getvalue(), encoding="utf-8")
+    restored = list(read_trajectories(str(log_file), strict=False))
+    assert len(restored) == 1
+    assert restored[0].meta["emit_truncated"] is True

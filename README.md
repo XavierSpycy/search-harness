@@ -159,6 +159,14 @@ Three layers of consistency:
 
 ## Developer Guide
 
+### Documentation & Production
+
+Full docs: `mkdocs serve` or the published site (`docs/` → GitHub Pages, see docs/releases.md). Highlights:
+
+- [Production deployment](docs/production.md) — gateway responsibilities (auth/rate-limit/TLS), env vars, trace collection, graceful shutdown, sandbox boundaries
+- [Observability](docs/observability.md) — trace schema & migration policy, `/metrics` list, retry/circuit-breaker semantics
+- [Releases](docs/releases.md) — SemVer + Keep a Changelog, breaking changes (0.1.0 → 0.2.0)
+
 ### Setup
 
 #### Installation

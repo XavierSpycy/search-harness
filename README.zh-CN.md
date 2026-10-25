@@ -163,6 +163,14 @@ Agentic RL 最隐蔽的坑，是训练时和服务时的评分不一致：奖励
 
 ## 开发指南
 
+### 文档与生产部署
+
+完整文档：`mkdocs serve` 或发布站点（`docs/` → GitHub Pages，见 docs/releases.md）。要点：
+
+- [生产部署](docs/production.md) — 网关职责（鉴权/限流/TLS）、环境变量、trace 采集、优雅关闭、sandbox 边界
+- [可观测性](docs/observability.md) — trace schema 与迁移政策、`/metrics` 清单、重试/熔断语义
+- [发布与版本](docs/releases.md) — SemVer + Keep a Changelog、Breaking 变更（0.1.0 → 0.2.0）
+
 ### 环境准备
 
 #### 安装

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -18,8 +18,13 @@ from search_harness.graph import (
     ShadowConfig,
     configure_trace_logging,
     graph_identity,
-    log_trajectory,
 )
+from search_harness.graph.trace_io import (
+    DEFAULT_MAX_TRACE_BYTES,
+    TraceEmitResult,
+    log_trajectory_bounded_safely,
+)
+from search_harness.lifecycle import InFlightTracker
 from search_harness.pipelines import (
     build_agentic_search_graph,
     default_client,
@@ -83,8 +88,29 @@ def _sse_error_event(error_id: str) -> str:
     )
 
 
-def create_app(client=None, search=None, crawl=None) -> FastAPI:
+async def _close_quietly(resource, name: str) -> None:
+    """关闭持有连接的依赖；缺 close 的对象（测试 fake）不报错。"""
+    close = getattr(resource, "close", None)
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception:
+        _logger.exception("关闭 %s 失败（不影响进程退出）", name)
+
+
+def create_app(
+    client=None,
+    search=None,
+    crawl=None,
+    *,
+    trace_max_bytes: Optional[int] = None,
+    shutdown_timeout: Optional[float] = None,
+) -> FastAPI:
     shadow = ShadowConfig.from_env()
+    # 服务侧 trace 发射上限（训练侧不设上限，见 trace_io docstring）
+    trace_cap = DEFAULT_MAX_TRACE_BYTES if trace_max_bytes is None else trace_max_bytes
+    drain_timeout = 30.0 if shutdown_timeout is None else shutdown_timeout
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -92,11 +118,22 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
         app.state.search = search or default_search()
         app.state.crawl = crawl or default_crawl()
         app.state.shadow = shadow
+        app.state.inflight = InFlightTracker()
+        app.state.draining = False
         configure_trace_logging()
         yield
-        await app.state.client.close()
+        # 优雅关闭：拒绝新请求 → drain（有上限）→ 依次关闭依赖
+        app.state.draining = True
+        cancelled = await app.state.inflight.drain(drain_timeout)
+        if cancelled:
+            _logger.warning("优雅关闭超时：取消 %d 个 in-flight 任务", cancelled)
+        await _close_quietly(app.state.client, "LLM client")
+        await _close_quietly(app.state.search, "search engine")
+        await _close_quietly(app.state.crawl, "crawl engine")
 
     app = FastAPI(title="search-harness", lifespan=lifespan)
+    # 预置：无 lifespan 的 ASGI 调用（嵌入/测试）不因缺 state 属性 500
+    app.state.draining = False
 
     @app.middleware("http")
     async def http_metrics_middleware(request: Request, call_next):
@@ -145,6 +182,9 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
 
     @app.post("/search")
     async def search_endpoint(request: SearchRequest):
+        if app.state.draining:
+            raise HTTPException(status_code=503, detail="server is shutting down")
+
         async def event_stream():
             started = time.perf_counter()
             outcome = "disconnect"  # 断连是默认出口：done/error 在路径上改写
@@ -171,6 +211,8 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
                     capture_snapshots=trace_id is not None,
                 )
                 task = asyncio.create_task(runner.run({"query": request.query}))
+                # 优雅关闭追踪：drain 等待/取消 runner 与 finish 任务
+                app.state.inflight.track(task)
 
                 # 独立的完成任务：trace 发射不依赖 SSE 生成器存活，
                 # 客户端中途断连也不丢已完成的采样轨迹
@@ -179,7 +221,10 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
                         trajectory = await task
                     except asyncio.CancelledError as error:
                         if task.cancelled():
-                            # 断连取消：生成器已死，静默收尾
+                            # 断连或 shutdown drain 的取消：静默收尾；
+                            # 生成器还活着时（shutdown 场景）给终止事件，
+                            # 让 SSE 流收尾而不是永远阻塞在 queue.get()
+                            queue.put_nowait(("error", trace_id or uuid.uuid4().hex))
                             return
                         # 节点透出的取消：入队错误事件，让流收尾而不是挂死
                         error_id = trace_id or uuid.uuid4().hex
@@ -204,10 +249,19 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
                                 "graph_hash", graph_identity(graph)["graph_hash"]
                             )
                             try:
-                                # 序列化（可能数 MB）在子线程执行，不阻塞事件循环；
-                                # 发射失败只告警，绝不影响响应
-                                await asyncio.to_thread(log_trajectory, trajectory)
-                                metrics.trace_emit.inc(outcome="ok")
+                                # 序列化（可能数 MB）在子线程执行，不阻塞事件
+                                # 循环；大小上限防超长行；失败只告警，绝不影响响应
+                                result: TraceEmitResult = await asyncio.to_thread(
+                                    log_trajectory_bounded_safely, trajectory, trace_cap
+                                )
+                                if result.ok:
+                                    metrics.trace_emit.inc(
+                                        outcome="truncated" if result.truncated else "ok"
+                                    )
+                                    metrics.trace_emit_bytes.observe(result.emitted_bytes)
+                                else:
+                                    _logger.error("shadow trace 发射失败（trace_id=%s）", trace_id)
+                                    metrics.trace_emit.inc(outcome="failed")
                             except Exception:
                                 _logger.exception("shadow trace 发射失败（trace_id=%s）", trace_id)
                                 metrics.trace_emit.inc(outcome="failed")
@@ -219,7 +273,7 @@ def create_app(client=None, search=None, crawl=None) -> FastAPI:
                         # 绝不延迟或吞掉终止事件（trace 是旁路产物）
                         await queue.put(("done", trajectory))
 
-                asyncio.create_task(finish())
+                app.state.inflight.track(asyncio.create_task(finish()))
             except Exception as error:
                 # setup 失败（图构建/Runner 构造/任务创建）：以脱敏 error
                 # 事件收尾（客户端已收到 200 流头，无法改写为 500）

@@ -35,6 +35,12 @@ async def replay_fork(
         raise ValueError("无法在空轨迹上 replay")
     if not 0 <= fork_step < len(trajectory.steps):
         raise ValueError(f"fork_step 越界：{fork_step}（轨迹共 {len(trajectory.steps)} 步）")
+    if trajectory.meta.get("emit_truncated"):
+        # 服务侧发射上限截断过的轨迹：payload 已不可用（打标记/清空），
+        # 基于垃圾快照 replay 会静默产出错误结论——显式拒绝
+        raise ValueError(
+            "截断的 trace 不可 replay（meta.emit_truncated）：步骤 payload 已不可用"
+        )
 
     start_node = trajectory.steps[fork_step].node
     input_payload = (
