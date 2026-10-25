@@ -1,10 +1,10 @@
 from typing import Any, Callable, Dict, Optional
 
+from search_harness.config.constant.prompts import ANSWER_SYSTEM_PROMPT
 from search_harness.llm.base import BaseClient
 from search_harness.llm.schemas import Message
 from search_harness.nodes.base import BaseNode
 from search_harness.nodes.context import build_evidence_context
-from search_harness.config.constant.prompts import ANSWER_SYSTEM_PROMPT
 
 
 class AnswerNode(BaseNode):

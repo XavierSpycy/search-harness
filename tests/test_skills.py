@@ -3,8 +3,8 @@ import json
 
 import httpx
 
-from search_harness.llm import ChatCompletionsClient, Message
 from search_harness.graph import Graph, Runner
+from search_harness.llm import ChatCompletionsClient, Message
 from search_harness.skills import Skill, SkillNode, SkillPolicyNode
 
 

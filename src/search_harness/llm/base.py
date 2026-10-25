@@ -1,6 +1,6 @@
-from typing import Optional, AsyncIterator
+from typing import AsyncIterator, Optional
 
-from search_harness.llm.schemas import Message, Tool, ChatResponse, ChatChunk
+from search_harness.llm.schemas import ChatChunk, ChatResponse, Message, Tool
 
 
 class BaseClient:

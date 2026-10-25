@@ -18,7 +18,6 @@ Wired into slime via::
     --custom-rm-path slime_generate_searchgym.reward_func
 """
 
-import asyncio
 import logging
 import os
 import re
@@ -27,9 +26,9 @@ from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
 from slime.utils.types import Sample
 
+from experiments.rewards import searchgym_f1_score
 from search_harness.engines.crawl.meilisearch import MeiliCrawlEngine
 from search_harness.engines.search.meilisearch import MeiliSearchEngine
-from experiments.rewards import searchgym_f1_score
 from search_harness.graph import (
     TurnRecorder,
     configure_trace_logging,

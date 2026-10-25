@@ -1,5 +1,5 @@
-from typing import Any, Dict, List, Optional, Literal
 from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional
 
 
 @dataclass

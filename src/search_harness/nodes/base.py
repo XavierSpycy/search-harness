@@ -1,7 +1,8 @@
 from typing import (
-    Dict,
     Any,
+    Dict,
 )
+
 
 class BaseNode:
     async def forward(self, payload: Dict[str, Any]) -> Dict[str, Any]:

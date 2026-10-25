@@ -1,4 +1,4 @@
-from search_harness.llm import Message, ToolCall, ChatResponse, ChatChunk
+from search_harness.llm import ChatChunk, ChatResponse, Message, ToolCall
 
 
 def test_message_factories():

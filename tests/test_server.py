@@ -3,13 +3,11 @@ import sys
 
 import httpx
 from fastapi.testclient import TestClient
+from helpers import capture_trace_logger, parse_sse
 
 from search_harness.graph import read_trajectories
 from search_harness.llm import ChatCompletionsClient
-
 from search_harness.server import create_app
-
-from helpers import capture_trace_logger, parse_sse
 
 
 def scripted_transport():

@@ -21,10 +21,9 @@ import re
 import string
 from typing import Any, Dict, List, Optional, Sequence
 
+from experiments.eval import em_match, f1_score, normalize_answer
 from search_harness.graph.trace import Trajectory
 from search_harness.rl import RewardFunction
-
-from experiments.eval import em_match, f1_score, normalize_answer
 
 # ---------------------------------------------------------------------------
 # Helpers

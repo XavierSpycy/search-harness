@@ -1,5 +1,5 @@
-from search_harness.engines.search.base import BaseSearchEngine
 from search_harness.engines.schemas import SearchPayload, SearchResult
+from search_harness.engines.search.base import BaseSearchEngine
 
 
 class MockSearchEngine(BaseSearchEngine):

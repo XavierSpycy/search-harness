@@ -1,10 +1,9 @@
 import asyncio
 import json
 
-from search_harness.graph import Runner, ShadowConfig, emit_trace
-from search_harness.graph.trace import Trajectory
-
 from helpers import capture_trace_logger, make_loop_graph
+
+from search_harness.graph import Runner, ShadowConfig, emit_trace
 
 
 class StubRng:

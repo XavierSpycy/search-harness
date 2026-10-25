@@ -1,9 +1,9 @@
+from dataclasses import dataclass
 from typing import (
-    Optional, 
     Literal,
+    Optional,
 )
 
-from dataclasses import dataclass
 
 @dataclass
 class SearchPayload:

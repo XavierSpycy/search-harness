@@ -1,16 +1,16 @@
 import json
-from typing import Any, Callable, Awaitable, Dict, Optional, AsyncIterator, Union
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Union
 
 import httpx
 
 from search_harness.llm.base import BaseClient
 from search_harness.llm.recording import current_call_sink
 from search_harness.llm.schemas import (
-    Message,
-    Tool,
-    ChatResponse,
     ChatChunk,
+    ChatResponse,
+    Message,
     TokenLogprob,
+    Tool,
     ToolCall,
     Usage,
 )

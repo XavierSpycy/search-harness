@@ -6,7 +6,6 @@ run without an LLM. LLM mode uses the harness's ChatCompletionsClient
 (OpenAI-compatible; defaults to DeepSeek via .env DEEPSEEK_API_KEY).
 """
 
-import itertools
 import json
 import random
 

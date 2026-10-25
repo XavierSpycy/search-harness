@@ -2,6 +2,8 @@ import asyncio
 import json
 from datetime import datetime
 
+from helpers import capture_trace_logger, make_loop_graph
+
 from search_harness.engines.schemas import PageContent, SearchResult
 from search_harness.graph import (
     Graph,
@@ -15,8 +17,6 @@ from search_harness.graph import (
 from search_harness.graph.trace_io import SCHEMA_VERSION, log_trajectory, log_trajectory_safely
 from search_harness.llm.schemas import Message
 from search_harness.nodes import BaseNode
-
-from helpers import capture_trace_logger, make_loop_graph
 
 
 class CountNode(BaseNode):

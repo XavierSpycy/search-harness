@@ -1,6 +1,3 @@
-from search_harness.graph.trace import StepRecord, Trajectory
-from search_harness.rl import RewardSum
-
 from experiments.eval import em_match
 from experiments.rewards import (
     EMOutcomeReward,
@@ -12,6 +9,8 @@ from experiments.rewards import (
     is_valid_sequence,
     searchgym_f1_score,
 )
+from search_harness.graph.trace import StepRecord, Trajectory
+from search_harness.rl import RewardSum
 
 
 def _trajectory(final_payload, steps=0):

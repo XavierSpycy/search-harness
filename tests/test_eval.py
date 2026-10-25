@@ -1,4 +1,4 @@
-from experiments.eval import normalize_answer, em_match, f1_score
+from experiments.eval import em_match, f1_score, normalize_answer
 
 
 def test_normalize_answer():

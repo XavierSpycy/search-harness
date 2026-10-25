@@ -2,7 +2,13 @@ import asyncio
 import os
 import tempfile
 
-from search_harness.config import YamlProvider, BaseProvider, get_config, set_config_provider, get_env, set_env_path
+from search_harness.config import (
+    YamlProvider,
+    get_config,
+    get_env,
+    set_config_provider,
+    set_env_path,
+)
 
 YAML_CONTENT = """llm:
   base_url: https://api.deepseek.com

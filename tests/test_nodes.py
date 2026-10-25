@@ -1,9 +1,9 @@
 import asyncio
 
-from search_harness.engines import SearchResult, PageContent
-from search_harness.engines.search import BaseSearchEngine
+from search_harness.engines import PageContent, SearchResult
 from search_harness.engines.crawl import BaseCrawlEngine
-from search_harness.nodes import SearchNode, FetchNode
+from search_harness.engines.search import BaseSearchEngine
+from search_harness.nodes import FetchNode, SearchNode
 
 
 class RaisingEngine(BaseSearchEngine):

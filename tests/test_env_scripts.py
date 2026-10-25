@@ -1,6 +1,6 @@
 import pytest
 
-from scripts.env import to_example, from_example
+from scripts.env import from_example, to_example
 
 
 def test_to_example_strips_values(tmp_path):

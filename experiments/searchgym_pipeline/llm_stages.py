@@ -5,8 +5,6 @@ semantics follow SearchGym (arXiv:2601.14615).
 
 import asyncio
 import json
-import random
-import re
 
 from experiments.searchgym_pipeline.schema import COMMA_FORMAT_TYPES
 

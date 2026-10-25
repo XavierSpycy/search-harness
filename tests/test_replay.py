@@ -1,9 +1,8 @@
 import asyncio
 
-from search_harness.graph import Graph, Runner, replay_fork
-from search_harness.nodes import BaseNode
-
 from helpers import CountNode, make_loop_graph
+
+from search_harness.graph import Graph, Runner, replay_fork
 
 
 class MetaStepCountGraph:

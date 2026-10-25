@@ -19,7 +19,6 @@ from search_harness.graph.trace import StepRecord
 from search_harness.llm import ChatCompletionsClient, Message
 from search_harness.nodes import BaseNode
 
-
 # ---- 探针实测的 DeepSeek OpenAI 兼容形状 ----
 
 LOGPROBS_CONTENT = [

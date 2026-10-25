@@ -1,10 +1,10 @@
 import asyncio
 import json
 
+from helpers import capture_trace_logger
+
 from search_harness.graph import Graph, ShadowConfig, rollout
 from search_harness.nodes import BaseNode
-
-from helpers import capture_trace_logger
 
 
 class AccumNode(BaseNode):

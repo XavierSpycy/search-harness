@@ -21,8 +21,8 @@ from search_harness.graph import (
 from search_harness.pipelines import (
     build_agentic_search_graph,
     default_client,
-    default_search,
     default_crawl,
+    default_search,
 )
 
 set_env_path(str(Path(__file__).parent.parent.parent / ".env"))

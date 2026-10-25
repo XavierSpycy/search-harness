@@ -6,7 +6,7 @@ edges with empirical mapping types, and need_access flags derived from
 the abstract-visible attribute snapshot.
 """
 
-from experiments.searchgym_pipeline.schema import SCHEMA, VALUE_TYPE_LABELS
+from experiments.searchgym_pipeline.schema import SCHEMA
 
 REVERSE_RELATION = {
     "located_country": "located_country_of",

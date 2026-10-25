@@ -1,10 +1,10 @@
 import copy
-from typing import Any, Awaitable, Callable, Dict, List, Optional
-from time import perf_counter
 from dataclasses import dataclass
+from time import perf_counter
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from search_harness.graph.graph import Graph
-from search_harness.graph.trace import Tracer, StepRecord, Trajectory
+from search_harness.graph.trace import StepRecord, Tracer, Trajectory
 from search_harness.llm.recording import current_call_sink
 
 

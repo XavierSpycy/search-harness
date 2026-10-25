@@ -1,7 +1,7 @@
 from typing import Any, Dict
 
-from search_harness.engines.search.base import BaseSearchEngine
 from search_harness.engines.schemas import SearchPayload
+from search_harness.engines.search.base import BaseSearchEngine
 from search_harness.nodes.base import BaseNode
 
 

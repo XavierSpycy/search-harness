@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List
 
 from search_harness.llm import BaseClient, Message, Tool
 from search_harness.nodes import BaseNode
