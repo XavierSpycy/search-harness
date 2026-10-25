@@ -3,7 +3,7 @@ from search_harness.engines.search.base import BaseSearchEngine
 
 
 class MockSearchEngine(BaseSearchEngine):
-    async def search(self, payload: SearchPayload) -> list[SearchResult]:
+    async def _search(self, payload: SearchPayload) -> list[SearchResult]:
         return [
             SearchResult(
                 index=0,

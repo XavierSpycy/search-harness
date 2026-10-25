@@ -9,6 +9,13 @@ import pytest
 from search_harness.engines.crawl import FirecrawlEngine, JinaReaderEngine
 from search_harness.engines.schemas import SearchPayload
 from search_harness.engines.search import BraveSearchEngine, SearchapiSearchEngine
+from search_harness.resilience import (
+    BreakerRegistry,
+    CircuitOpenError,
+    PermanentProviderError,
+    RetryPolicy,
+    TransientProviderError,
+)
 
 
 def test_brave_request_shape_and_parsing():
@@ -194,7 +201,8 @@ def _assert_http_error_propagates(engine_factory, run):
     engine = engine_factory(
         httpx.MockTransport(lambda r: httpx.Response(500, json={"error": "boom"}))
     )
-    with pytest.raises(httpx.HTTPStatusError):
+    # 模板方法归一化：500 重试耗尽后以 TransientProviderError 上抛
+    with pytest.raises(TransientProviderError):
         asyncio.run(run(engine))
     asyncio.run(engine.close())
 
@@ -215,7 +223,8 @@ def test_malformed_json_propagates():
         api_key="k",
         transport=httpx.MockTransport(lambda r: httpx.Response(200, text="not json")),
     )
-    with pytest.raises(json.JSONDecodeError):
+    # 畸形响应归一化为 permanent：不重试，直接上抛
+    with pytest.raises(PermanentProviderError):
         asyncio.run(engine.search(SearchPayload(query="q")))
     asyncio.run(engine.close())
 
@@ -228,10 +237,12 @@ def test_redirect_not_followed():
         return httpx.Response(302, headers={"Location": "https://elsewhere"})
 
     engine = SearchapiSearchEngine(api_key="k", transport=httpx.MockTransport(handler))
-    # follow_redirects=False：3xx 不跟随；httpx 的 raise_for_status 对 3xx 同样抛错
-    with pytest.raises(httpx.HTTPStatusError):
+    # follow_redirects=False：3xx 不跟随；raise_for_status 抛错后归一化为
+    # permanent（重定向不重试——重试大概率得到同一个 3xx）
+    with pytest.raises(PermanentProviderError) as info:
         asyncio.run(engine.search(SearchPayload(query="q")))
     asyncio.run(engine.close())
+    assert info.value.status_code == 302
     assert len(calls) == 1
 
 
@@ -258,3 +269,96 @@ def test_client_reused_across_calls():
     asyncio.run(engine.search(SearchPayload(query="b")))
     asyncio.run(engine.close())
     assert len(calls) == 2
+
+
+# ---- 重试与熔断（模板方法层）----
+
+
+def test_engine_retries_503_then_succeeds():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": "overloaded"})
+        return httpx.Response(200, json={"organic_results": [{"title": "t", "link": "https://l"}]})
+
+    engine = SearchapiSearchEngine(api_key="k", transport=httpx.MockTransport(handler))
+    results = asyncio.run(engine.search(SearchPayload(query="q")))
+    asyncio.run(engine.close())
+    assert len(results) == 1
+    assert len(calls) == 2  # 引擎默认 1 次重试
+
+
+def test_engine_permanent_400_no_retry():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(400, json={"error": "bad"})
+
+    engine = BraveSearchEngine(api_key="k", transport=httpx.MockTransport(handler))
+    with pytest.raises(PermanentProviderError) as info:
+        asyncio.run(engine.search(SearchPayload(query="q")))
+    asyncio.run(engine.close())
+    assert info.value.status_code == 400
+    assert len(calls) == 1
+
+
+def test_engine_timeout_retried():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow upstream")
+        return httpx.Response(200, json={"web": {"results": []}})
+
+    engine = BraveSearchEngine(api_key="k", transport=httpx.MockTransport(handler))
+    asyncio.run(engine.search(SearchPayload(query="q")))
+    asyncio.run(engine.close())
+    assert len(calls) == 2
+
+
+def test_engine_retries_disabled_by_policy():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(503, json={})
+
+    engine = JinaReaderEngine(
+        transport=httpx.MockTransport(handler), retry_policy=RetryPolicy(max_retries=0)
+    )
+    with pytest.raises(TransientProviderError):
+        asyncio.run(engine.extract("https://example.com/x"))
+    asyncio.run(engine.close())
+    assert len(calls) == 1
+
+
+def test_engine_breaker_shared_and_opens():
+    registry = BreakerRegistry(failure_threshold=1)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(500, json={})
+
+    engine = SearchapiSearchEngine(api_key="k", transport=httpx.MockTransport(handler), breaker_registry=registry)
+    with pytest.raises(TransientProviderError):
+        asyncio.run(engine.search(SearchPayload(query="q")))
+    # 熔断打开：第二次逻辑请求直接 CircuitOpenError，不再发请求
+    with pytest.raises(CircuitOpenError):
+        asyncio.run(engine.search(SearchPayload(query="q")))
+    asyncio.run(engine.close())
+    assert len(calls) == 2  # 第一次逻辑请求的 2 次尝试
+
+
+def test_crawl_engine_exhausted_retries_raise_transient():
+    engine = FirecrawlEngine(
+        api_key="k",
+        transport=httpx.MockTransport(lambda r: httpx.Response(500, json={})),
+    )
+    with pytest.raises(TransientProviderError):
+        asyncio.run(engine.extract("https://example.com/x"))
+    asyncio.run(engine.close())

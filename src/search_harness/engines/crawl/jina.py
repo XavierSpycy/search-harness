@@ -1,7 +1,10 @@
+from typing import Optional
+
 import httpx
 
 from search_harness.engines.crawl.base import BaseCrawlEngine
 from search_harness.engines.schemas import PageContent
+from search_harness.resilience import BreakerRegistry, RetryPolicy
 
 
 class JinaReaderEngine(BaseCrawlEngine):
@@ -11,14 +14,21 @@ class JinaReaderEngine(BaseCrawlEngine):
         *,
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_policy: Optional[RetryPolicy] = None,
+        breaker_registry: Optional[BreakerRegistry] = None,
     ):
         self._base_url = base_url.rstrip("/")
+        super().__init__(
+            retry_policy=retry_policy,
+            breaker_registry=breaker_registry,
+            breaker_key=f"{type(self).__name__}:{self._base_url}",
+        )
         # 长生命周期 client：复用连接池，可注入 MockTransport 供测试与重试/熔断
         self._client = httpx.AsyncClient(
             timeout=timeout, transport=transport, follow_redirects=False
         )
 
-    async def extract(self, url: str) -> PageContent:
+    async def _extract(self, url: str) -> PageContent:
         response = await self._client.get(f"{self._base_url}/{url}")
         response.raise_for_status()
         return PageContent(

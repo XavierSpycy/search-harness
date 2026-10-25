@@ -12,9 +12,11 @@ class MeiliCrawlEngine(BaseCrawlEngine):
     """
 
     def __init__(self, search_engine: MeiliSearchEngine):
+        # 无自有网络连接（委托 search engine 的内存缓存）：不设熔断 key
+        super().__init__()
         self._search_engine = search_engine
 
-    async def extract(self, url: str) -> PageContent:
+    async def _extract(self, url: str) -> PageContent:
         content = await self._search_engine.access(url)
         if not content:
             return PageContent(url=url, content="", title="")

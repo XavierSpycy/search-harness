@@ -92,6 +92,11 @@ def test_search_sse_stream():
 
 
 def test_shadow_trace_logged_when_sampled(tmp_path, monkeypatch):
+    # 先显式配置：capture 恢复的是进入前的状态，本测试不能依赖
+    # 同文件其他测试先跑过 configure_trace_logging（顺序独立性）
+    from search_harness.graph import configure_trace_logging
+
+    configure_trace_logging()
     monkeypatch.setenv("SHADOW_SAMPLING_RATE", "1")
 
     with capture_trace_logger() as stream:
@@ -176,9 +181,9 @@ def test_capture_snapshots_wiring(monkeypatch):
     assert calls["capture_snapshots"] is False
 
 
-def test_runner_failure_yields_error_event():
+def test_runner_failure_yields_sanitized_error_event(caplog):
     def failing_handler(request):
-        return httpx.Response(500, json={"error": "boom"})
+        return httpx.Response(500, json={"error": "boom-secret-credential"})
 
     client = ChatCompletionsClient(
         api_key="test", base_url="http://test", transport=httpx.MockTransport(failing_handler)
@@ -188,6 +193,93 @@ def test_runner_failure_yields_error_event():
         assert response.status_code == 200
 
     events = parse_sse(response.text)
-    # 执行失败以终止性 error 事件收尾，而非协议级断流
+    # 执行失败以终止性 error 事件收尾，而非协议级断流；
+    # 客户端只拿通用摘要 + error_id，上游报错文本绝不回传
     assert events[-1]["type"] == "error"
-    assert "boom" in events[-1]["detail"] or "500" in events[-1]["detail"]
+    assert events[-1]["code"] == "internal_error"
+    assert events[-1]["detail"] == "internal server error"
+    assert events[-1]["error_id"]
+    assert "boom-secret-credential" not in response.text
+    # 完整异常只进服务端日志
+    assert any("请求执行失败" in record.message for record in caplog.records)
+
+
+def test_search_request_validation():
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        # 空 query / 纯空白 / 超长
+        assert c.post("/search", json={"query": ""}).status_code == 422
+        assert c.post("/search", json={"query": "   "}).status_code == 422
+        assert c.post("/search", json={"query": "x" * 5000}).status_code == 422
+        # max_iters 越界
+        assert c.post("/search", json={"query": "hi", "max_iters": 0}).status_code == 422
+        assert c.post("/search", json={"query": "hi", "max_iters": 51}).status_code == 422
+        # 非法 benchmark / 未知字段
+        assert c.post("/search", json={"query": "hi", "benchmark": "unknown"}).status_code == 422
+        assert c.post("/search", json={"query": "hi", "extra": 1}).status_code == 422
+        # 合法请求不受影响（query 前后空白被 strip）
+        response = c.post("/search", json={"query": " 你好 "})
+        assert response.status_code == 200
+        assert parse_sse(response.text)[-1]["type"] == "done"
+
+
+def test_metrics_endpoint(monkeypatch):
+    # 固定采样率：本测试的 trace_emit 断言不能依赖环境里的 SHADOW_SAMPLING_RATE
+    monkeypatch.setenv("SHADOW_SAMPLING_RATE", "0")
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        c.post("/search", json={"query": "你好"})
+
+        response = c.get("/metrics")
+        assert response.status_code == 200
+        assert "text/plain" in response.headers["content-type"]
+        body = response.text
+        # provider/http/trace 指标出现；label 不含 base_url
+        assert "search_harness_provider_requests_total" in body
+        assert "search_harness_http_requests_total" in body
+        assert "search_harness_trace_emit_total" not in body  # 未采样不发射
+        assert "http://test" not in body
+
+
+def test_setup_failure_yields_error_event_and_metrics_balanced(monkeypatch):
+    # 图构建抛异常（代码/配置错误）：SSE 以脱敏 error 收尾，
+    # inflight gauge 归零、stream duration 记 error
+    import search_harness.server as server_module
+    from search_harness import metrics
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("setup-boom-secret")
+
+    monkeypatch.setattr(server_module, "build_agentic_search_graph", boom)
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+    with TestClient(create_app(client=client, search=None, crawl=None)) as c:
+        response = c.post("/search", json={"query": "你好"})
+        assert response.status_code == 200
+
+    events = parse_sse(response.text)
+    assert events[-1]["type"] == "error"
+    assert events[-1]["detail"] == "internal server error"
+    assert "setup-boom-secret" not in response.text
+    rendered = metrics.registry().render()
+    assert "search_harness_inflight_requests 0" in rendered
+    assert 'search_harness_search_stream_duration' in rendered
+    assert 'outcome="error"' in rendered
+
+
+def test_unhandled_exception_handler_sanitized():
+    client = ChatCompletionsClient(api_key="test", base_url="http://test", transport=scripted_transport())
+    app = create_app(client=client, search=None, crawl=None)
+
+    @app.get("/boom")
+    async def boom():
+        raise RuntimeError("leak-me-please")
+
+    # raise_server_exceptions=False：验证 handler 产出的 500 响应本体，
+    # 而不是 TestClient 把服务器异常重抛
+    with TestClient(app, raise_server_exceptions=False) as c:
+        response = c.get("/boom")
+        assert response.status_code == 500
+        body = response.json()
+        assert body["error"]["detail"] == "internal server error"
+        assert body["error"]["error_id"]
+        assert "leak-me-please" not in response.text

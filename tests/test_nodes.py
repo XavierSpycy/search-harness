@@ -7,27 +7,30 @@ from search_harness.nodes import FetchNode, SearchNode
 
 
 class RaisingEngine(BaseSearchEngine):
-    async def search(self, payload):
+    def __init__(self):
+        super().__init__()
+
+    async def _search(self, payload):
         raise RuntimeError("invalid api key")
 
 
 class EmptyEngine(BaseSearchEngine):
-    async def search(self, payload):
+    async def _search(self, payload):
         return []
 
 
 class OneResultEngine(BaseSearchEngine):
-    async def search(self, payload):
+    async def _search(self, payload):
         return [SearchResult(index=0, title="t", snippet="s", url=f"http://x/{payload.query}")]
 
 
 class RaisingCrawl(BaseCrawlEngine):
-    async def extract(self, url):
+    async def _extract(self, url):
         raise RuntimeError("boom")
 
 
 class GoodCrawl(BaseCrawlEngine):
-    async def extract(self, url):
+    async def _extract(self, url):
         return PageContent(url=url, content=f"content of {url}")
 
 

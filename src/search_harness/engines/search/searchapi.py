@@ -1,7 +1,10 @@
+from typing import Optional
+
 import httpx
 
 from search_harness.engines.schemas import SearchPayload, SearchResult
 from search_harness.engines.search.base import BaseSearchEngine
+from search_harness.resilience import BreakerRegistry, RetryPolicy
 
 
 class SearchapiSearchEngine(BaseSearchEngine):
@@ -12,16 +15,23 @@ class SearchapiSearchEngine(BaseSearchEngine):
         *,
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_policy: Optional[RetryPolicy] = None,
+        breaker_registry: Optional[BreakerRegistry] = None,
     ):
         self._api_key = api_key
         self._engine = engine
         self._base_url = "https://www.searchapi.io/api/v1/search"
+        super().__init__(
+            retry_policy=retry_policy,
+            breaker_registry=breaker_registry,
+            breaker_key=f"{type(self).__name__}:{self._base_url}",
+        )
         # 长生命周期 client：复用连接池，可注入 MockTransport 供测试与重试/熔断
         self._client = httpx.AsyncClient(
             timeout=timeout, transport=transport, follow_redirects=False
         )
 
-    async def search(self, payload: SearchPayload) -> list[SearchResult]:
+    async def _search(self, payload: SearchPayload) -> list[SearchResult]:
         params = {
             "engine": self._engine,
             "q": payload.query,

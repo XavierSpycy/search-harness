@@ -1,7 +1,10 @@
+from typing import Optional
+
 import httpx
 
 from search_harness.engines.schemas import SearchPayload, SearchResult
 from search_harness.engines.search.base import BaseSearchEngine
+from search_harness.resilience import BreakerRegistry, RetryPolicy
 
 
 class MeiliSearchEngine(BaseSearchEngine):
@@ -25,10 +28,17 @@ class MeiliSearchEngine(BaseSearchEngine):
         index_name: str = "wiki",
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_policy: Optional[RetryPolicy] = None,
+        breaker_registry: Optional[BreakerRegistry] = None,
     ):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._index_name = index_name
+        super().__init__(
+            retry_policy=retry_policy,
+            breaker_registry=breaker_registry,
+            breaker_key=f"{type(self).__name__}:{self._base_url}",
+        )
         # 长生命周期 client：复用连接池，可注入 MockTransport 供测试与重试/熔断
         self._client = httpx.AsyncClient(
             timeout=timeout, transport=transport, follow_redirects=False
@@ -43,7 +53,7 @@ class MeiliSearchEngine(BaseSearchEngine):
             "Content-Type": "application/json",
         }
 
-    async def search(self, payload: SearchPayload) -> list[SearchResult]:
+    async def _search(self, payload: SearchPayload) -> list[SearchResult]:
         query = (payload.query or "").strip()
         if not query:
             return []
