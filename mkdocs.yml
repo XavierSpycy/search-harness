@@ -1,0 +1,41 @@
+site_name: search-harness
+site_description: Agentic search harness——可换 LLM/搜索后端、图执行、RL 训练轨迹与 shadow 实验
+theme:
+  name: material
+  language: zh
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - toc:
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            show_source: false
+            heading_level: 2
+            show_root_heading: true
+            members_order: source
+nav:
+  - 首页: index.md
+  - 快速开始: quickstart.md
+  - 开发指南:
+      - 中文: development.zh-CN.md
+      - English: development.md
+  - 训练环境（slime）: infra.zh-CN.md
+  - 生产部署: production.md
+  - 可观测性: observability.md
+  - 发布与版本: releases.md
+  - API 参考:
+      - 图执行与轨迹: api/graph.md
+      - LLM 客户端: api/llm.md
+      - 搜索引擎与抓取: api/engines.md
+      - 节点: api/nodes.md
+      - 运行时（韧性/指标/URL/生命周期/sandbox）: api/runtime.md
+      - 服务端: api/server.md

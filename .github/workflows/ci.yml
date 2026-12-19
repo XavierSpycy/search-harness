@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package with test extras
+        # mcp/server 必须装：mcp.py / server.py 才会被真实覆盖，
+        # 而不是被 skip 后计入未覆盖行
+        run: pip install -e ".[dev,server,experiments,mcp]"
+      - name: Lint
+        run: ruff check src tests experiments
+      - name: Test with coverage
+        run: pytest tests --cov=search_harness --cov-report=term-missing --cov-fail-under=90
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install docs extras
+        # server/mcp 必须装：mkdocstrings 引用需要 import 才能生成
+        run: pip install -e ".[docs,server,mcp]"
+      - name: Build docs (strict)
+        run: mkdocs build --strict

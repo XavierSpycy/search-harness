@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    target-branch: "dev"
+    open-pull-requests-limit: 5
+    # 默认 increase 会放宽 major 约束（mcp<2.0 → <3.0）并引入破坏性
+    # 更新 PR；increase-if-necessary 只在现有约束无法满足时才放宽
+    versioning-strategy: increase-if-necessary
+    ignore:
+      # mcp 2.x 是破坏性升级（FastMCP→MCPServer）：项目代码与测试
+      # 用 1.x API，主动迁移完成前不接受自动放宽
+      - dependency-name: "mcp"
+        versions: [">=2.0"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    target-branch: "dev"
